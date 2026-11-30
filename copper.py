@@ -104,10 +104,11 @@ def copper_close_date(field, now_utc=None):
     """Which trading day a Google Finance copper field refers to, given when it was read.
 
     A new session opens at 6pm New York time (Sunday 6pm for Monday). Google shows the current
-    session; 'Previous close' is the trading day before it, 'Settlement price' the latest settled day.
+    session, and both 'Previous close' and 'Settlement price' are the settle of the trading day before
+    it (checked against real runs: Google does not update at the 1:30pm settlement, only at the 6pm roll).
     Exchange holidays are not modelled."""
-    if field.startswith("settlement"):
-        return latest_settled_day(now_utc)
+    # Google only rolls its copper figures when the next session opens (6pm New York), so before
+    # then both 'Settlement price' and 'Previous close' still refer to the prior session's settle.
     ny = _ny(now_utc)
     d, t = ny.date(), ny.time()
     if d.weekday() == 5 or (d.weekday() == 6 and t < dt.time(18, 0)):     # weekend: Friday's session shown

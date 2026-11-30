@@ -4,7 +4,7 @@ on:
   schedule:
     # 21:20 UTC Mon–Fri = Tue–Sat 8:20am Sydney in summer (AEDT) / 7:20am in winter (AEST).
     # Always after the US/Canadian close, so every holding has a completed close on its home exchange.
-    - cron: "20 21 * * 1-5"
+    - cron: "20 21 * * 0-4"
   workflow_dispatch:        # "Run workflow" button
     inputs:
       send_email:

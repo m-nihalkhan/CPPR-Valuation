@@ -58,6 +58,14 @@ GUT = 28          # one left/right margin for every block in the email (px)
 GAP = 8           # gap between tiles / columns (px)
 
 
+def all_holdings_multiple(hs, key):
+    """Weighted harmonic multiple over ALL holdings with data, loss-makers included
+    (= total value / total earnings). None if the fund's total earnings are not positive."""
+    num = [(x["weight"], x[key]) for x in hs if isinstance(x.get(key), (int, float)) and x[key] != 0]
+    y = sum(w / m for w, m in num)
+    return sum(w for w, _ in num) / y if y > 0 else None
+
+
 def tile_cells(tiles):
     """Three tiles in a row whose outer edges sit exactly on the margins."""
     pads = [f"padding:0 {GAP // 2}px {GAP}px 0", f"padding:0 {GAP // 2}px {GAP}px", f"padding:0 0 {GAP}px {GAP // 2}px"]
@@ -288,7 +296,9 @@ def build_html(data):
         button = (f'<a href="{escape(dash)}" style="display:inline-block;background:{COPPER};color:#ffffff;{HFONT};'
                   f'font-size:13px;font-weight:600;text-decoration:none;padding:10px 18px;border-radius:6px">'
                   f'Open live dashboard &rarr;</a>') if dash else ""
-        cov = lambda k: f'{s.get(k + "_coverage", 0) * 100:.0f}% of fund covered' if isinstance(s.get(k + "_coverage"), (int, float)) else ""
+        def cov(k):                       # small line: the all-holdings figure (loss-makers included)
+            full = all_holdings_multiple(hs, k)
+            return f'{cell_x(full)} incl. loss-makers' if full is not None else "n/a incl. loss-makers"
         fund = s.get("market_value_aud")
 
         def stile(label_, value, sub):
@@ -323,9 +333,9 @@ def build_html(data):
                           stile("Fund value", f'A${fund / 1e6:,.1f}m' if isinstance(fund, (int, float)) else "n/a",
                                 f'{s.get("holdings")} holdings')])
             + f'</tr></table>'
-            f'<div style="{HFONT};font-size:12px;color:#c9d2e3;padding:6px 0 0">Weighted harmonic averages of positive '
-            f'multiples &middot; {s.get("with_data")}/{s.get("holdings")} holdings with live data &middot; '
-            f'{s.get("loss_making")} loss-making &middot; full Excel model attached</div>'
+            f'<div style="{HFONT};font-size:12px;color:#c9d2e3;padding:6px 0 0">Headline = profitable holdings; small figure incl. loss-makers '
+            f'&middot; {s.get("with_data")}/{s.get("holdings")} holdings with data &middot; '
+            f'{s.get("loss_making")} loss-making &middot; Excel model attached</div>'
             f'</td></tr>')
 
         out.extend(copper_section(s))

@@ -269,15 +269,15 @@ def fetch(ticker):
 
 
 def fetch_copper(prev):
-    """Copper price = previous close from Google Finance (COMEX: HGW00), with the trading day it
-    refers to. The 2-year weekly history for the betas still comes from Yahoo (HG=F, same contract).
+    """Copper price from Google Finance (COMEX: HGW00): the settlement / previous-close figure for the
+    same trading day as the stock closes (the latest settled day), with that date. The 2-year weekly history for the betas still comes from Yahoo (HG=F, same contract).
     If Google fails, the last good Google price (and its date) is reused and flagged as stale.
     Returns dict: price, day (ISO), label (for Excel), field, note (for email), weekly."""
-    price, field = copper.google_copper_price()
+    fields, reason = copper.google_copper_fields()
+    price, day, field = copper.pick_copper_close(fields) if fields else (None, None, reason)
     stamp = dt.datetime.now(ZoneInfo("Australia/Sydney")).strftime("%d %b %Y %H:%M")
     if price is not None:
-        day = copper.copper_close_date(field)
-        kind = "settlement price" if field.startswith("settlement") else "previous close"
+        kind = "settlement" if field.startswith("settlement") else "previous close"
         out = {"price": price, "day": day.isoformat(), "field": kind, "stale": False,
                "label": f"{day:%a %d %b %Y} ({kind}, Google Finance)",
                "note": f"{kind} for {day:%a %d %b %Y}, retrieved {stamp} Sydney"}

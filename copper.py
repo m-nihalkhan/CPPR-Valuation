@@ -48,24 +48,34 @@ def _first_number_after(text, label, window=400):
     return float(m.group(1).replace(",", "")) if m else None
 
 
-def parse_google_quote(html):
-    """Previous close (US$/lb) from a Google Finance quote page. Falls back to the settlement
-    price, then to last price minus the day's change. Returns (value, field) or (None, reason)."""
+def parse_google_fields(html):
+    """All copper price fields found on a Google Finance quote page (US$/lb)."""
     import html as htmlmod
     import re
     text = htmlmod.unescape(re.sub(r"<[^>]+>", " | ", html))
     text = re.sub(r"\s+", " ", text)
+    out = {}
     for label in ("Previous close", "Settlement price"):
         v = _first_number_after(text, label)
         if v and 0.5 < v < 50:
-            return v, label.lower()
-    last = re.search(r'data-last-price="([0-9.]+)"', html)
-    chg = re.search(r'data-last-normal-market-change="?(-?[0-9.]+)', html) or \
-          re.search(r'\(([+-][0-9.]+)\)\s*(?:today|1D)', text)
-    if last and chg:
-        v = float(last.group(1)) - float(chg.group(1))
-        if 0.5 < v < 50:
-            return v, "previous close (price minus day change)"
+            out[label.lower()] = v
+    if "previous close" not in out:
+        last = re.search(r'data-last-price="([0-9.]+)"', html)
+        chg = re.search(r'data-last-normal-market-change="?(-?[0-9.]+)', html) or \
+              re.search(r'\(([+-][0-9.]+)\)\s*(?:today|1D)', text)
+        if last and chg:
+            v = float(last.group(1)) - float(chg.group(1))
+            if 0.5 < v < 50:
+                out["previous close"] = v
+    return out
+
+
+def parse_google_quote(html):
+    """Backwards-compatible single value: previous close, else settlement price."""
+    f = parse_google_fields(html)
+    for k in ("previous close", "settlement price"):
+        if k in f:
+            return f[k], k
     return None, "previous close not found on the page"
 
 
@@ -76,24 +86,68 @@ def _prev_weekday(d):
     return d
 
 
-def copper_close_date(field, now_utc=None):
-    """Which trading day's close Google's figure refers to, given when it was read.
-
-    COMEX copper trades in sessions that open at 6pm New York time for the next trading day.
-    'Previous close' = the trading day before the session Google is showing.
-    'Settlement price' = the latest settled day (settlement is at about 1:30pm New York).
-    Weekends are skipped; exchange holidays are not modelled."""
+def _ny(now_utc=None):
     from zoneinfo import ZoneInfo
-    ny = (now_utc or dt.datetime.now(dt.timezone.utc)).astimezone(ZoneInfo("America/New_York"))
+    return (now_utc or dt.datetime.now(dt.timezone.utc)).astimezone(ZoneInfo("America/New_York"))
+
+
+def latest_settled_day(now_utc=None):
+    """Latest COMEX trading day that has settled (settlement ≈ 1:30pm New York), weekends skipped."""
+    ny = _ny(now_utc)
+    d = ny.date()
+    if d.weekday() >= 5 or ny.time() < dt.time(13, 30):
+        d = _prev_weekday(d if d.weekday() < 5 else d + dt.timedelta(days=7 - d.weekday()))
+    return d
+
+
+def copper_close_date(field, now_utc=None):
+    """Which trading day a Google Finance copper field refers to, given when it was read.
+
+    A new session opens at 6pm New York time (Sunday 6pm for Monday). Google shows the current
+    session; 'Previous close' is the trading day before it, 'Settlement price' the latest settled day.
+    Exchange holidays are not modelled."""
     if field.startswith("settlement"):
-        d = ny.date()
-        if d.weekday() >= 5 or ny.time() < dt.time(13, 30):
-            d = _prev_weekday(d) if d.weekday() < 5 else _prev_weekday(d + dt.timedelta(days=7 - d.weekday()))
-        return d
-    session = ny.date() if ny.time() < dt.time(18, 0) else ny.date() + dt.timedelta(days=1)
-    while session.weekday() >= 5:                     # Sat/Sun -> Monday's session
-        session += dt.timedelta(days=1)
+        return latest_settled_day(now_utc)
+    ny = _ny(now_utc)
+    d, t = ny.date(), ny.time()
+    if d.weekday() == 5 or (d.weekday() == 6 and t < dt.time(18, 0)):     # weekend: Friday's session shown
+        session = d - dt.timedelta(days=d.weekday() - 4)
+    elif t >= dt.time(18, 0):
+        session = d + dt.timedelta(days=1)
+        while session.weekday() >= 5:
+            session += dt.timedelta(days=1)
+    else:
+        session = d
     return _prev_weekday(session)
+
+
+def google_copper_fields(timeout=20):
+    """Fetch every copper price field from Google Finance (COMEX: HGW00)."""
+    import requests
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                             "Chrome/124.0 Safari/537.36",
+               "Accept-Language": "en-US,en;q=0.9"}
+    try:
+        r = requests.get(GOOGLE_URL, headers=headers, cookies={"CONSENT": "YES+"}, timeout=timeout)
+        r.raise_for_status()
+    except Exception as e:
+        return {}, f"Google Finance unavailable ({type(e).__name__})"
+    f = parse_google_fields(r.text)
+    return f, ("ok" if f else "copper price not found on the page")
+
+
+def pick_copper_close(fields, now_utc=None):
+    """Choose the Google field whose trading day matches the stocks' (the latest settled day).
+    Returns (price, day, field) or (None, None, reason)."""
+    target = latest_settled_day(now_utc)
+    dated = {k: copper_close_date(k, now_utc) for k in fields}
+    for k in ("settlement price", "previous close"):          # exact match with the stocks' day first
+        if k in fields and dated[k] == target:
+            return fields[k], dated[k], k
+    for k in ("settlement price", "previous close"):          # otherwise the most recent available
+        if k in fields:
+            return fields[k], dated[k], k
+    return None, None, "no copper price field"
 
 
 def google_copper_price(timeout=20):

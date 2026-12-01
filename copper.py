@@ -2,7 +2,7 @@
 Copper price sensitivity (copper beta) for the ETF valuation model.
 
 Method (also documented on the Copper Beta sheet and in README):
-  * Weekly closes (Friday) over the last 2 years: 105 prices -> 104 weekly returns.
+  * Weekly closes (Friday) over the last 3 years: 157 prices -> 156 weekly returns.
   * Stock returns are in each stock's own trading currency (dividend-adjusted closes);
     copper is COMEX copper futures (Yahoo: HG=F) in US$/lb. Using local-currency returns
     keeps exchange-rate moves out of the copper beta.
@@ -10,7 +10,7 @@ Method (also documented on the Copper Beta sheet and in README):
     weeks where both returns exist. R², correlation, observations, standard error and a
     95% confidence interval are reported. Fewer than 52 paired weeks -> no beta.
   * Scenario: estimated share-price move = beta x copper price change. Everything else
-    (EPS, EBITDA, net debt, book NAV, FX, shares) is held constant: this is a market-price
+    (EPS, EBITDA, net debt, FX, shares – all refreshed daily from Yahoo) is taken as of this morning: a market-price
     sensitivity, not a fundamental earnings forecast.
 
 refresh.py calls these functions each morning; the Excel sheets use the same maths in
@@ -22,9 +22,11 @@ import math
 import pandas as pd
 from openpyxl.styles import Alignment, Font, PatternFill
 
-COPPER_TICKER = "HG=F"       # Yahoo: used only for the 2-year weekly history behind the betas
+COPPER_TICKER = "HG=F"       # Yahoo: used only for the 3-year weekly history behind the betas
 GOOGLE_URL = "https://www.google.com/finance/quote/HGW00:COMEX"   # current copper price (previous close)
-WEEKS = 104                  # weekly returns used (≈ 2 years)
+WEEKS = 156                  # weekly returns used (3 years)
+HIST_PERIOD = "5y"           # Yahoo history requested (yfinance has no "3y"; the grid keeps the last 3 years)
+HORIZON = "3-year weekly"    # how the horizon is described in the email and model
 MIN_OBS = 52                 # fewer paired weeks than this -> no beta
 SHOCKS = (-0.30, -0.20, -0.10, -0.05, 0.05, 0.10, 0.20, 0.30)   # copper moves shown in the email
 WEAK_R2 = 0.10               # below this the relationship is flagged as weak
@@ -309,7 +311,7 @@ def write_sheets(wb, prices, copper_close, copper_date, stamp, copper_iso=None, 
     hs["D2"] = "Close of:"
     hs["E2"] = copper_date
     hs["F2"] = copper_iso
-    hs["G2"] = (f"Current price: Google Finance (COMEX: HGW00). Weekly history below: Friday closes, last {WEEKS + 1} weeks, "
+    hs["G2"] = (f"Current price: Google Finance (COMEX: HGW00). Weekly history below: Friday closes, last {WEEKS + 1} weeks (3 years), "
                 f"Yahoo HG=F (same COMEX contract, US$/lb); "
                 f"stocks in their own trading currency, dividend-adjusted. Refreshed {stamp}." + (f" {note}" if note else ""))
     for ref in ("A2", "D2"):
@@ -353,6 +355,31 @@ def write_sheets(wb, prices, copper_close, copper_date, stamp, copper_iso=None, 
     for ws in (hs, rs):
         ws.sheet_view.showGridLines = False
         ws.sheet_properties.tabColor = "B8692E"
+
+
+def update_beta_sheet(wb, n_returns):
+    """Point the Copper Beta formulas at however many weekly returns are on Copper Returns
+    (156 = 3 years) and keep the horizon wording in the model up to date. Safe to run every day."""
+    import re
+    last = FIRST_ROW + n_returns - 1
+    rng = re.compile(r"('Copper Returns'!\$[A-Z]{1,3}\$\d+:\$[A-Z]{1,3}\$)(\d+)")
+    if "Copper Beta" in wb.sheetnames:
+        ws = wb["Copper Beta"]
+        for row in ws.iter_rows():
+            for c in row:
+                v = c.value
+                if isinstance(v, str) and v.startswith("=") and "Copper Returns" in v:
+                    c.value = rng.sub(lambda m: m.group(1) + (str(last) if int(m.group(2)) > FIRST_ROW else m.group(2)), v)
+        ws["A2"] = ("OLS regression of each stock's weekly return (own currency, dividend-adjusted) on the weekly return of "
+                    f"COMEX copper futures (HG=F), last 3 years ({n_returns} weeks, Friday to Friday). Beta 1.5 = the share has "
+                    "historically moved ~1.5% in the same week for each 1% copper move. Needs ≥52 paired weeks; "
+                    "R² < 0.10 = weak relationship. All formulas – trace them back to Copper Returns.")
+    if "Cover" in wb.sheetnames:
+        wb["Cover"]["C45"] = ("Slope of a regression of each stock's weekly return (own currency, dividend-adjusted) on COMEX "
+                              f"copper futures (HG=F) returns over the last 3 years ({n_returns} weeks). Needs ≥52 paired weeks. "
+                              "Horizon: the estimated share-price move in the same week as the copper move.")
+    if "Dashboard" in wb.sheetnames:
+        wb["Dashboard"]["B29"] = "Copper beta (3y weekly)"
 
 
 def init_scenario(wb, copper_close):
@@ -417,7 +444,10 @@ def etf_summary(items, copper_close, copper_date, prices):
         scen[f"{shock:+.0%}"] = beta * shock if beta is not None else None
     ranked = sorted((x for x in items if isinstance(x.get("copper_beta"), (int, float))),
                     key=lambda x: x["copper_beta"], reverse=True)
+    rets = prices[COPPER_TICKER]
+    window = (f"{prices.index[0]:%d %b %Y} to {prices.index[-1]:%d %b %Y}" if len(prices) else None)
     return {"copper_price": copper_close, "copper_price_source": copper_date, "copper_week_change": wk,
+            "copper_beta_weeks": max(len(prices) - 1, 0), "copper_beta_window": window,
             "copper_beta_weighted": beta, "copper_beta_coverage": covered,
             "copper_scenarios": scen,
             "copper_top_beta": [{"company": x["company"], "beta": x["copper_beta"], "r2": x.get("copper_r2"),
@@ -446,7 +476,7 @@ def _holdings_rows(wb):
 
 def write_charts(wb, prices):
     """(Re)build the Copper Charts sheet: copper price chart, copper vs holdings index,
-    copper-beta bar chart and a holdings table with 2-year sparklines (added after saving)."""
+    copper-beta bar chart and a holdings table with 3-year sparklines (added after saving)."""
     from openpyxl.chart import BarChart, LineChart, Reference
     from openpyxl.styles import Border, Side
     from openpyxl.utils import get_column_letter
@@ -457,9 +487,9 @@ def write_charts(wb, prices):
     ws = wb.create_sheet(CHART_SHEET, index=wb.sheetnames.index(anchor) + 1)
     ws.sheet_view.showGridLines = False
     ws.sheet_properties.tabColor = "B8692E"
-    ws["A1"] = "Copper Charts – two years of weekly prices at a glance"
+    ws["A1"] = "Copper Charts – three years of weekly prices at a glance"
     ws["A1"].font = Font(name="Arial", size=16, bold=True, color=NAVY)
-    ws["A2"] = ("Rebuilt by the daily refresh from the Copper History sheet (weekly Friday closes, last 2 years). "
+    ws["A2"] = ("Rebuilt by the daily refresh from the Copper History sheet (weekly Friday closes, last 3 years). "
                 "Sparklines show each holding's own-currency price trend; the orange dot is the latest week.")
     ws["A2"].font = Font(name="Arial", size=9, italic=True, color="595959")
 
@@ -533,8 +563,8 @@ def write_charts(wb, prices):
 
     # ---- holdings table with sparkline column
     thin = Side(style="thin", color="D5DBE5")
-    heads = ["Company", "Ticker", "Weight", "Copper beta", "R²", "Reliability", "2-year price trend",
-             "1-year change", "2-year change"]
+    heads = ["Company", "Ticker", "Weight", "Copper beta", "R²", "Reliability", "3-year price trend",
+             "1-year change", "3-year change"]
     for j, h in enumerate(heads, 1):
         c = ws.cell(TABLE_ROW, j, h)
         c.font, c.fill = HDR_FONT, HDR_FILL
@@ -607,7 +637,7 @@ def fill_beta_chart(wb, items_by_ticker):
         return
     ch = BarChart()
     ch.type = "bar"
-    ch.title = "Copper beta by holding (2-year weekly)"
+    ch.title = "Copper beta by holding (3-year weekly)"
     ch.roundedCorners = False
     ch.legend = None
     ch.visible_cells_only = False

@@ -3,7 +3,8 @@ Daily refresh for the ETF valuation model.
 
   1. Reads the tickers on the Holdings sheet of CPPR_Valuation_Model.xlsx
   2. Pulls the latest official close on each stock's home exchange, plus shares, EPS (trailing + consensus), balance sheet and EBITDA from Yahoo Finance (yfinance)
-  3. Writes the raw numbers into the Data sheet (the Valuation/Dashboard formulas do the rest in Excel)
+  3. Checks every figure (see validate()) and writes the raw numbers into the Data sheet
+     (the Valuation/Dashboard formulas do the rest in Excel)
   4. Writes data/valuation.json with the same metrics, for the Lovable dashboard
 
 Run:  pip install -r requirements.txt
@@ -35,9 +36,24 @@ SUBUNITS = {"GBp": ("GBP", 100), "GBX": ("GBP", 100), "ZAc": ("ZAR", 100), "ILA"
 DATA_COLS = ["ticker", "status", "updated", "price", "ccy", "fin_ccy", "fx_fin_trade", "fx_trade_aud",
              "shares", "eps_ttm", "eps_fy0", "eps_fy1", "debt", "cash", "minority", "ebitda_ttm",
              "assets", "liabilities", "equity", "y_pe", "y_fpe", "y_ev_ebitda", "y_name",
-             "stmt_date", "next_earnings", "close_date", "exchange"]
+             "stmt_date", "next_earnings", "close_date", "exchange",
+             "n_analysts_fy0", "n_analysts_fy1", "checks"]
 DATA_HEADERS = {"stmt_date": "Latest statement period end", "next_earnings": "Next earnings date (Yahoo)",
-                "close_date": "Close date (home exchange)", "exchange": "Exchange"}
+                "close_date": "Close date (home exchange)", "exchange": "Exchange",
+                "n_analysts_fy0": "Analysts – current FY EPS", "n_analysts_fy1": "Analysts – next FY EPS",
+                "checks": "Data checks (see Cover)"}
+
+# Companies whose Yahoo share count covers only the listed line. Whole-company totals (all share classes):
+#   Jiangxi Copper: 2,075,247,405 Shanghai A shares + 1,387,482,000 Hong Kong H shares (company share capital, HKEX/etnet)
+TOTAL_SHARES = {"0358.HK": 3_462_729_405}
+
+# Trailing P/E, forward P/E and EV/EBITDA: Yahoo's published figure (Statistics page) is used when it exists;
+# otherwise the model calculates it. Current P/E is always calculated (Yahoo doesn't publish it).
+# Data checks (validate): differences between Yahoo's figure and the model's calculation are flagged.
+CHECK_TOL = 0.30          # Yahoo's published multiple vs the model's calculation: more than 30% apart -> flagged
+MAX_PE = 100              # P/E above this: earnings close to zero – kept but flagged
+STALE_DAYS = 7            # close older than this many days: flagged
+OLD_STMT_DAYS = 270       # latest financial statements older than ~9 months: flagged
 
 # Fallback local closing hour if Yahoo doesn't say whether the market is still open
 DEFAULT_CLOSE_HOUR = 17.5
@@ -199,8 +215,8 @@ def eps_to_trading(eps, fx_ft, price, ref_pe):
 def fetch(ticker):
     t = yf.Ticker(ticker)
     info = t.info or {}
-    try:   # 2 years of daily prices: latest close + weekly closes for the copper beta
-        hist = t.history(period="2y", interval="1d", auto_adjust=False)
+    try:   # daily prices: latest close + weekly closes for the 3-year copper beta
+        hist = t.history(period=copper.HIST_PERIOD, interval="1d", auto_adjust=False)
     except Exception:
         hist = None
     price, close_date = last_close(t, info, hist)
@@ -223,13 +239,24 @@ def fetch(ticker):
     bs = t.quarterly_balance_sheet
     if bs is None or bs.empty:
         bs = t.balance_sheet
-    shares = (num(info.get("sharesOutstanding")) or num(info.get("impliedSharesOutstanding"))
-              or latest(bs, "Ordinary Shares Number", "Share Issued"))
+    # Share count. Yahoo's sharesOutstanding can cover only the listed line (e.g. Hong Kong H shares,
+    # not the Shanghai A shares), which understates market cap and EV. If another source shows a much
+    # larger company total, use the total and note it.
+    s_line = num(info.get("sharesOutstanding"))
+    s_all = [x for x in (s_line, num(info.get("impliedSharesOutstanding")),
+                         latest(bs, "Ordinary Shares Number", "Share Issued")) if x and x > 0]
+    shares, share_note = (s_line or (s_all[0] if s_all else None)), None
+    if ticker in TOTAL_SHARES:
+        s_all.append(TOTAL_SHARES[ticker])
+    if shares and s_all and max(s_all) > 1.5 * shares:
+        share_note = (f"Share count: Yahoo lists {shares / 1e6:,.0f}m for this listing but {max(s_all) / 1e6:,.0f}m "
+                      f"for the whole company (other share classes / dual listing) – company total used for market cap and EV")
+        shares = max(s_all)
 
     y_pe, y_fpe = num(info.get("trailingPE")), num(info.get("forwardPE"))
     eps_ttm = eps_to_trading(num(info.get("trailingEps")), fx_ft, price, y_pe)
 
-    eps_fy0 = eps_fy1 = None
+    eps_fy0 = eps_fy1 = n_fy0 = n_fy1 = None
     try:
         est = t.earnings_estimate
         if est is not None and not est.empty and "avg" in est.columns:
@@ -240,6 +267,9 @@ def fetch(ticker):
             factor = (conv / ref) if (ref and conv) else fx_ft
             eps_fy0 = raw0 * factor if raw0 is not None else None
             eps_fy1 = raw1 * factor if raw1 is not None else None
+            if "numberOfAnalysts" in est.columns:
+                n_fy0 = num(est.loc["0y", "numberOfAnalysts"]) if "0y" in est.index else None
+                n_fy1 = num(est.loc["+1y", "numberOfAnalysts"]) if "+1y" in est.index else None
     except Exception:
         pass
 
@@ -265,12 +295,14 @@ def fetch(ticker):
         "close_date": close_date,
         "exchange": info.get("fullExchangeName") or info.get("exchange"),
         "weekly": copper.weekly_closes(hist),
+        "n_analysts_fy0": int(n_fy0) if n_fy0 else None, "n_analysts_fy1": int(n_fy1) if n_fy1 else None,
+        "_notes": [share_note] if share_note else [],
     }
 
 
 def fetch_copper(prev):
     """Copper price from Google Finance (COMEX: HGW00): the settlement / previous-close figure for the
-    same trading day as the stock closes (the latest settled day), with that date. The 2-year weekly history for the betas still comes from Yahoo (HG=F, same contract).
+    same trading day as the stock closes (the latest settled day), with that date. The 3-year weekly history for the betas still comes from Yahoo (HG=F, same contract).
     If Google fails, the last good Google price (and its date) is reused and flagged as stale.
     Returns dict: price, day (ISO), label (for Excel), field, note (for email), weekly."""
     fields, reason = copper.google_copper_fields()
@@ -292,7 +324,7 @@ def fetch_copper(prev):
     out["weekly"] = None
     for attempt in range(RETRIES):
         try:
-            hist = yf.Ticker(copper.COPPER_TICKER).history(period="2y", interval="1d", auto_adjust=False)
+            hist = yf.Ticker(copper.COPPER_TICKER).history(period=copper.HIST_PERIOD, interval="1d", auto_adjust=False)
             out["weekly"] = copper.weekly_closes(hist)
             break
         except Exception as e:
@@ -302,7 +334,7 @@ def fetch_copper(prev):
 
 
 # --------------------------------------------------------------------------- metrics (mirror of the Valuation sheet formulas)
-def metrics(d, weight, broker_nav=None):
+def metrics(d, weight):
     def ratio(a, b):
         if a is None or b is None:
             return None
@@ -317,15 +349,23 @@ def metrics(d, weight, broker_nav=None):
     mi = (d.get("minority") or 0) * f / 1e6
     ev = eq + nd + mi if eq is not None else None
     ebitda = d["ebitda_ttm"] * f / 1e6 if d.get("ebitda_ttm") is not None else None
-    nav = d["equity"] * f / sh if (d.get("equity") is not None and sh) else None
+    def pick(yahoo, calc):
+        y = num(yahoo)
+        return (y, "Yahoo") if isinstance(y, (int, float)) else (calc, "Model")
+
+    pe_t, pe_t_src = pick(d.get("y_pe"), ratio(p, d.get("eps_ttm")))
+    pe_f, pe_f_src = pick(d.get("y_fpe"), ratio(p, d.get("eps_fy1")))
+    # Yahoo's EV/EBITDA divides an EV in the trading currency by EBITDA in the reporting currency, so it is
+    # only usable when the two are the same currency; otherwise the model's (currency-matched) figure is used.
+    same_ccy = d.get("fin_ccy") == d.get("ccy")
+    ev_e, ev_e_src = pick(d.get("y_ev_ebitda") if same_ccy else None, ratio(ev, ebitda) if ev is not None else None)
     out.update({
         "price": p, "currency": d["ccy"], "price_aud": p * aud if aud else None, "fx_to_aud": aud,
         "equity_value_m": eq, "net_debt_m": nd, "minority_m": mi, "enterprise_value_m": ev,
-        "ebitda_ttm_m": ebitda, "ev_ebitda": ratio(ev, ebitda) if ev is not None else None,
-        "pe_trailing": ratio(p, d.get("eps_ttm")), "pe_current": ratio(p, d.get("eps_fy0")),
-        "pe_forward": ratio(p, d.get("eps_fy1")),
-        "nav_per_share": nav, "p_nav": ratio(p, nav),
-        "broker_nav": broker_nav, "p_broker_nav": ratio(p, broker_nav) if broker_nav else None,
+        "ebitda_ttm_m": ebitda, "ev_ebitda": ev_e, "ev_ebitda_source": ev_e_src,
+        "pe_trailing": pe_t, "pe_trailing_source": pe_t_src,
+        "pe_current": ratio(p, d.get("eps_fy0")), "pe_current_source": "Model",
+        "pe_forward": pe_f, "pe_forward_source": pe_f_src,
         "equity_value_aud_m": eq * aud if eq is not None else None,
         "enterprise_value_aud_m": ev * aud if ev is not None else None,
         "yahoo_pe": d.get("y_pe"), "yahoo_forward_pe": d.get("y_fpe"), "yahoo_ev_ebitda": d.get("y_ev_ebitda"),
@@ -363,6 +403,206 @@ def style_data_sheet(ws, n):
                 cell.alignment = Alignment(horizontal="right")
 
 
+# --------------------------------------------------------------------------- data checks
+def validate(rec, now):
+    """Sanity-check one holding's figures every morning and record any issues in rec['checks']:
+    Yahoo's published multiple vs the model's own calculation, single-analyst consensus, extreme P/Es,
+    big forecast swings, stale prices and old statements."""
+    notes = [n for n in (rec.pop("_notes", None) or []) if n]
+    p = rec.get("price")
+    if not isinstance(p, (int, float)) or p <= 0:
+        rec["checks"] = "; ".join(notes) or None
+        return
+
+    def pe(e):
+        return p / e if isinstance(e, (int, float)) and e else None
+
+    # Yahoo's published multiple (used) vs the model's own calculation: flag if far apart
+    f = num(rec.get("fx_fin_trade")) or 1
+    sh = num(rec.get("shares"))
+    ev = ebitda = None
+    if sh and isinstance(rec.get("ebitda_ttm"), (int, float)):
+        ev = p * sh + ((num(rec.get("debt")) or 0) - (num(rec.get("cash")) or 0) + (num(rec.get("minority")) or 0)) * f
+        ebitda = rec["ebitda_ttm"] * f
+    for label, ours, yk in (("Trailing P/E", pe(rec.get("eps_ttm")), "y_pe"),
+                            ("Forward P/E", pe(rec.get("eps_fy1")), "y_fpe"),
+                            ("EV/EBITDA", ev / ebitda if ev and ebitda else None, "y_ev_ebitda")):
+        theirs = num(rec.get(yk))
+        if yk == "y_ev_ebitda" and rec.get("fin_ccy") != rec.get("ccy"):
+            continue                       # Yahoo's figure mixes currencies here and isn't used
+        if ours and theirs and ours > 0 and theirs > 0 and abs(ours / theirs - 1) > CHECK_TOL:
+            notes.append(f"{label}: Yahoo publishes {theirs:.1f}x (used); the model's own calculation gives {ours:.1f}x")
+    # soft checks (kept, flagged)
+    for key, nk, label in (("eps_fy0", "n_analysts_fy0", "Current-year"), ("eps_fy1", "n_analysts_fy1", "Next-year")):
+        n = rec.get(nk)
+        if rec.get(key) is not None and isinstance(n, (int, float)) and n < 2:
+            notes.append(f"{label} consensus is a single analyst")
+    for key, label in (("eps_ttm", "Trailing"), ("eps_fy0", "Current"), ("eps_fy1", "Forward")):
+        v = pe(rec.get(key))
+        if key != "eps_fy0" and isinstance(num(rec.get("y_pe" if key == "eps_ttm" else "y_fpe")), (int, float)):
+            v = num(rec.get("y_pe" if key == "eps_ttm" else "y_fpe"))
+        if v and v > MAX_PE:
+            notes.append(f"{label} P/E {v:,.0f}x – earnings close to zero")
+    t, f = rec.get("eps_ttm"), rec.get("eps_fy1")
+    if isinstance(t, (int, float)) and isinstance(f, (int, float)) and t > 0 and f > 0 and max(t / f, f / t) > 4:
+        notes.append("Earnings forecast to change more than 4x vs the last 12 months – check for one-off items")
+    for key, limit, text in (("close_date", STALE_DAYS, "Price is {d} days old (close {v})"),
+                             ("stmt_date", OLD_STMT_DAYS, "Latest financial statements are for the period to {v}")):
+        v = rec.get(key)
+        try:
+            d = (now.date() - dt.date.fromisoformat(str(v)[:10])).days if v else None
+        except ValueError:
+            d = None
+        if d is not None and d > limit:
+            notes.append(text.format(d=d, v=str(v)[:10]))
+    rec["checks"] = "; ".join(notes) if notes else "OK"
+
+
+# --------------------------------------------------------------------------- model layout
+NEG_MULT = '0.00"x";[Red]"–";"-"'      # negative multiple shown as a red dash (value kept in the cell)
+
+
+def update_model_layout(wb):
+    """Keep the workbook in line with the current design. Safe to run every day:
+    NAV removed, negative multiples shown as red dashes, analyst counts and data checks on the
+    Dashboard, Cover text (sources, checks, horizon) up to date."""
+    from openpyxl.styles import Alignment, Font
+
+    def clear_hide(ws, cols, first, last):
+        for col in cols:
+            for r in range(first, last + 1):
+                ws[f"{col}{r}"].value = None
+            ws.column_dimensions[col].hidden = True
+
+    if "Valuation" in wb.sheetnames:
+        va = wb["Valuation"]
+        clear_hide(va, ("S", "T", "U", "AC", "AD"), 4, 154)
+        # column R (was book NAV): the exchange and currency the forward P/E is in
+        hdr = va["Q4"]
+        va["R4"] = "Exchange (currency) – fwd P/E basis"
+        va["R4"].font, va["R4"].fill = hdr.font.copy(), hdr.fill.copy()
+        va["R4"].alignment = hdr.alignment.copy()
+        va["Q4"] = "Forward P/E (local ccy)"
+        va.column_dimensions["R"].hidden = False
+        va.column_dimensions["R"].width = 22
+        for r in range(5, 155):
+            va[f"R{r}"] = (f'=IF(ISNUMBER($F{r}),IFERROR(INDEX(Data!$AA:$AA,$F{r})&" ("&INDEX(Data!$E:$E,$F{r})&")","n/a"),'
+                           f'IF($C{r}="","","n/a"))')
+            va[f"R{r}"].number_format = "General"
+            va[f"R{r}"].font = va[f"C{r}"].font.copy()
+            va[f"R{r}"].alignment = Alignment(horizontal="left")
+        for r in range(5, 155):
+            tail = f'"n/a"),IF($C{r}="","","n/a"))'
+            calc_pe = lambda c: (f'IF(ISNUMBER(INDEX(Data!${c}:${c},$F{r})),IF(INDEX(Data!${c}:${c},$F{r})<>0,'
+                                 f'$AJ{r}/INDEX(Data!${c}:${c},$F{r}),"NM"),"n/a")')
+            yahoo_first = lambda y, calc: (f'=IF(ISNUMBER($F{r}),IFERROR(IF(ISNUMBER(INDEX(Data!${y}:${y},$F{r})),'
+                                           f'INDEX(Data!${y}:${y},$F{r}),{calc}),' + tail)
+            ev_calc = f'IF(ISNUMBER($M{r}),IF($M{r}<>0,$L{r}/$M{r},"NM"),"n/a")'
+            # Yahoo's EV/EBITDA only when the company reports in its trading currency (otherwise Yahoo mixes currencies)
+            va[f"N{r}"] = (f'=IF(ISNUMBER($F{r}),IFERROR(IF(AND(ISNUMBER(INDEX(Data!$V:$V,$F{r})),'
+                           f'INDEX(Data!$E:$E,$F{r})=INDEX(Data!$F:$F,$F{r})),INDEX(Data!$V:$V,$F{r}),{ev_calc}),' + tail)
+            va[f"O{r}"] = yahoo_first("T", calc_pe("J"))       # trailing: Yahoo, else price / trailing EPS
+            va[f"Q{r}"] = yahoo_first("U", calc_pe("L"))       # forward: Yahoo, else price / next-FY consensus EPS
+            for col in ("N", "O", "P", "Q"):
+                va[f"{col}{r}"].number_format = NEG_MULT
+        va["B2"] = ("All formulas. Values in Australian dollars (latest Yahoo FX); m = millions. Negative multiple = "
+                    "loss-making: shown as a red dash and excluded from ETF averages (reinstated automatically once positive). "
+                    "Everything is in A$ EXCEPT forward P/E, which is in each stock's local currency on its home exchange (column R). "
+                    "Trailing P/E, forward P/E and EV/EBITDA = Yahoo Finance's published figure where available, otherwise "
+                    "calculated here; current P/E is always calculated. NM = zero denominator; n/a = no data.")
+    if "Holdings" in wb.sheetnames:
+        clear_hide(wb["Holdings"], ("H", "I"), 4, 154)
+    if "Copper Sensitivity" in wb.sheetnames:
+        cs = wb["Copper Sensitivity"]
+        clear_hide(cs, ("W", "X"), 14, max(cs.max_row, 170))
+        for c in range(1, 27):
+            h = str(cs.cell(14, c).value or "")
+            if "P/E" in h or "EV/EBITDA" in h:
+                for r in range(15, cs.max_row + 1):
+                    cs.cell(r, c).number_format = NEG_MULT
+        if isinstance(cs["A2"].value, str):
+            cs["A2"] = cs["A2"].value.replace("net debt, book NAV, FX", "net debt, FX")
+        cs["A2"] = ("Type a copper price in the yellow cell. Each holding's share price moves by (copper beta × copper % change). "
+                    "Earnings (EPS, EBITDA), net debt, FX and share counts are this morning's figures, updated every day from "
+                    "the latest financial statements, analyst forecasts and FX rates on Yahoo Finance; the scenario changes only "
+                    "the copper price, so it is a market-price sensitivity, not an earnings forecast. Actual figures (left) are never overwritten.")
+        cs["B12"], cs["C12"] = "Horizon", "1 week"
+        cs["D12"] = ("Estimated move in the same week as the copper move; betas from 3 years of weekly returns "
+                     "(156 weeks). Earnings, debt and FX are this morning's figures (updated daily from the latest "
+                     "statements and Yahoo Finance); the scenario changes only the copper price.")
+        cs["B12"].font = Font(name="Arial", size=10, bold=True)
+        cs["C12"].font = Font(name="Arial", size=10, bold=True, color="B8692E")
+        cs["D12"].font = Font(name="Arial", size=9, italic=True, color="595959")
+    if "Copper Scenarios" in wb.sheetnames:
+        sc = wb["Copper Scenarios"]
+        sc["A2"] = ("Horizon: 1 week – estimated share-price move in the same week as each copper move, using betas from "
+                    "3 years of weekly returns (156 weeks). Estimated move = copper beta × copper move (floored at -100%). "
+                    "Edit the yellow copper moves if you want different shocks.")
+    if "Dashboard" in wb.sheetnames:
+        d = wb["Dashboard"]
+        for ref in ("F8", "F9", "F10", "F11"):
+            d[ref].number_format = NEG_MULT
+        d["E10"] = "Forward P/E (next FY, local ccy)"
+        d["H18"] = "Forward P/E (next FY, local ccy)"
+        d["B13"] = "Listed currency / exchange"
+        d["C13"] = ('=IF($F$4="","",INDEX(Valuation!$H:$H,$F$4)&IFERROR(" – "&INDEX(Data!$AA:$AA,'
+                    'MATCH($C$9,Data!$A:$A,0)),""))')
+        look = ('IFERROR(IF(INDEX(Data!${c}:${c},MATCH($C$9,Data!$A:$A,0))="","–",'
+                'INDEX(Data!${c}:${c},MATCH($C$9,Data!$A:$A,0))),"n/a")')
+        d["E14"] = "Analyst consensus & data checks"
+        d["E15"], d["F15"] = "Analysts – current FY EPS", '=IF($F$4="","",' + look.format(c="AB") + ")"
+        d["E16"], d["F16"] = "Analysts – next FY EPS", '=IF($F$4="","",' + look.format(c="AC") + ")"
+        d["E17"], d["F17"] = "Data checks", '=IF($F$4="","",' + look.format(c="AD") + ")"
+        d["E18"], d["F18"] = None, None
+        for ref in ("F15", "F16"):
+            d[ref].number_format = "0"
+        d["F17"].alignment = Alignment(wrap_text=True, vertical="top")
+        for ref in ("H22", "I22", "H23", "I23"):
+            d[ref].value = None
+    if "Data" in wb.sheetnames:
+        da = wb["Data"]
+        src = da.cell(FIRST - 1, DATA_COLS.index("exchange") + 1)
+        for k in ("n_analysts_fy0", "n_analysts_fy1", "checks"):
+            c = da.cell(FIRST - 1, DATA_COLS.index(k) + 1, DATA_HEADERS[k])
+            c.font, c.fill = src.font.copy(), src.fill.copy()
+            c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        da.column_dimensions["AD"].width = 70
+    if "Cover" in wb.sheetnames:
+        cv = wb["Cover"]
+        cv["B20"], cv["C20"] = "Negative multiples", (
+            "Loss-making companies have no meaningful P/E or EV/EBITDA. They are shown as a red dash, left out of the "
+            "ETF averages, and reinstated automatically on the first morning they turn positive. The number stays in the cell.")
+        cv["B21"], cv["C21"] = "Data checks", (
+            "Every refresh, flagged: Yahoo's published P/E or EV/EBITDA more than 30% away from the model's own calculation, "
+            "single-analyst consensus, P/E above 100x, earnings forecast to change more than 4x, prices older than 7 days, "
+            "statements older than 9 months, and share counts that cover only one listing (company total used). "
+            "Results: Data sheet, last column, and Dashboard.")
+        cv["B23"], cv["C23"] = "'NM' / 'n/a'", "NM = zero denominator. n/a = no data."
+        cv["C14"] = ("Yahoo Finance's published trailing P/E (Statistics page). If Yahoo has none: price ÷ EPS over the "
+                     "last 12 months from the company's reported results.")
+        cv["C15"] = ("Price ÷ analyst consensus EPS for the current financial year: the mean of the brokers' forecasts as "
+                     "published by Yahoo Finance (estimate '0y'); analyst count on the Data sheet.")
+        cv["C16"] = ("Yahoo Finance's published forward P/E (Statistics page). If Yahoo has none: price ÷ analyst consensus "
+                     "EPS for next financial year (Yahoo estimate '+1y'); analyst count on the Data sheet. Always in the stock's "
+                     "LOCAL currency on its home exchange (Valuation column R) – the only figure not in A$.")
+        cv["B26"], cv["C26"] = "Currency", ("Everything is in A$ (latest Yahoo FX) EXCEPT forward P/E, which is in each stock's "
+                                            "local currency on its home exchange (price and EPS both in the listing currency).")
+        cv["C19"] = ("Yahoo Finance's published EV/EBITDA (Statistics page) for companies that report in the currency they "
+                     "trade in. Otherwise (Yahoo's figure mixes currencies), or if Yahoo has none: enterprise value ÷ EBITDA, "
+                     "last 12 months, all in one currency.")
+        cv["C31"] = "Cells for you to fill in or select (dropdowns, what-if copper price)."
+        cv["C37"] = ("Yahoo Finance via the yfinance Python library: closing prices on each stock's home exchange, trailing EPS, "
+                     "consensus EPS (mean of analysts' forecasts, which Yahoo licenses from third-party estimate providers), "
+                     "latest financial statements (EBITDA, debt, cash, minorities, shares) and FX rates.")
+        cv["B38"], cv["C38"] = "Copper", ("Price: Google Finance, COMEX copper (HGW00), previous settlement. Beta history: "
+                                         "3 years of weekly closes, COMEX copper futures (Yahoo HG=F).")
+        cv["C48"] = ("Copper Sensitivity sheet: type a copper price; share move = beta × copper % change. EPS, EBITDA, debt "
+                     "and FX are the latest figures (refreshed daily from financial statements and Yahoo Finance); only the "
+                     "copper price changes in the scenario – a market-price sensitivity, not an earnings forecast.")
+        for ref in ("C20", "C21", "C37", "C38"):
+            cv[ref].alignment = Alignment(wrap_text=True, vertical="top")
+
+
 # --------------------------------------------------------------------------- main
 def main():
     wb = openpyxl.load_workbook(WORKBOOK)
@@ -373,8 +613,7 @@ def main():
         etf, name, tk = ho.cell(r, 1).value, ho.cell(r, 2).value, ho.cell(r, 3).value
         if name and tk:
             holdings.append({"etf": str(etf).strip(), "company": name, "ticker": str(tk).strip(),
-                             "country": ho.cell(r, 4).value, "mv": num(ho.cell(r, 6).value) or 0,
-                             "broker_nav": num(ho.cell(r, 8).value), "broker_src": ho.cell(r, 9).value})
+                             "country": ho.cell(r, 4).value, "mv": num(ho.cell(r, 6).value) or 0})
 
     # previous values, so a failed ticker keeps its last good data
     prev = {}
@@ -421,6 +660,10 @@ def main():
         print(f"{tk:12s} {rec['status']}")
         time.sleep(PAUSE)
 
+    # ---- data checks (every morning)
+    for tk, rec in rows.items():
+        validate(rec, now)
+
     # ---- write Data sheet
     for r in range(FIRST, max(da.max_row, FIRST) + 1):
         for c in range(1, len(DATA_COLS) + 1):
@@ -457,7 +700,9 @@ def main():
     rets = copper.returns_table(prices)
     betas = {tk: copper.beta_stats(rets[tk], rets[copper.COPPER_TICKER]) for tk in rows}
     copper.write_sheets(wb, prices, cu_close, cu["label"], stamp, cu["day"], "Copper price: " + cu["note"] + ".")
+    copper.update_beta_sheet(wb, len(rets))
     copper.init_scenario(wb, cu_close)
+    update_model_layout(wb)
     whatif_price = copper.set_whatif(wb, os.environ.get("WHATIF_COPPER_PRICE"))
     copper.write_charts(wb, prices)
     copper.fill_beta_chart(wb, {h["ticker"]: {"company": h["company"], **betas.get(h["ticker"], {})} for h in holdings})
@@ -476,9 +721,11 @@ def main():
         items = []
         for h in hs:
             d = rows.get(h["ticker"])
-            m = metrics(d if d and isinstance(d.get("price"), (int, float)) else None, h["mv"] / tot, h["broker_nav"])
+            m = metrics(d if d and isinstance(d.get("price"), (int, float)) else None, h["mv"] / tot)
             m.update(company=h["company"], ticker=h["ticker"], country=h["country"],
-                     broker_nav_source=h["broker_src"], status=(d or {}).get("status"),
+                     status=(d or {}).get("status"),
+                     checks=(d or {}).get("checks"),
+                     analysts_current=(d or {}).get("n_analysts_fy0"), analysts_forward=(d or {}).get("n_analysts_fy1"),
                      last_updated=(d or {}).get("updated"),
                      statement_date=(d or {}).get("stmt_date"),
                      next_earnings_date=(d or {}).get("next_earnings"),
@@ -490,8 +737,12 @@ def main():
         summary = {"holdings": len(items),
                    "with_data": sum(1 for x in items if x.get("price") is not None),
                    "loss_making": sum(1 for x in items if isinstance(x.get("pe_trailing"), (int, float)) and x["pe_trailing"] < 0),
+                   "loss_making_weight": sum(x["weight"] for x in items
+                                             if isinstance(x.get("pe_trailing"), (int, float)) and x["pe_trailing"] < 0),
+                   "yahoo_published": {k: sum(1 for x in items if x.get(f"{k}_source") == "Yahoo")
+                                       for k in ("pe_trailing", "pe_forward", "ev_ebitda")},
                    "market_value_aud": sum(h["mv"] for h in hs)}
-        for key in ("pe_trailing", "pe_current", "pe_forward", "ev_ebitda", "p_nav"):
+        for key in ("pe_trailing", "pe_current", "pe_forward", "ev_ebitda"):
             summary[f"{key}_weighted"], summary[f"{key}_coverage"] = harmonic(items, key)
         horizon = (now.date() + dt.timedelta(days=14)).isoformat()
         summary["new_results"] = [x["company"] for x in items if x.get("new_results")]

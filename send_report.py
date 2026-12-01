@@ -84,15 +84,35 @@ def label(text):
             f'padding-bottom:6px">{text}</div>')
 
 
+RED_DASH = '<span style="color:#b42318;font-weight:600">&ndash;</span>'
+
+
 def cell_x(v):
-    """Multiple, with NM / n/a greyed out."""
+    """Multiple, with NM / n/a greyed out. Negative (loss-making) multiples are not meaningful:
+    shown as a red dash and left out of every fund average."""
     if v == "NM":
         return f'<span style="color:#9aa3b0;font-style:italic">NM</span>'
     if isinstance(v, (int, float)):
         if v < 0:
-            return f'<span style="color:#b42318">{v:.1f}x</span>'
+            return RED_DASH
         return f"{v:.1f}x"
     return '<span style="color:#c3c9d2">n/a</span>'
+
+
+def cell_src(x, key):
+    """Multiple with a small * when the model calculated it because Yahoo publishes none."""
+    v = x.get(key)
+    mark = (f'<sup style="color:{MUTED};font-size:9px">*</sup>'
+            if x.get(f"{key}_source") == "Model" and isinstance(v, (int, float)) and v > 0 else "")
+    return cell_x(v) + mark
+
+
+EXCHANGES = {"Toronto": "TSX", "TSXV": "TSX Venture", "HKSE": "HKEX", "Stockholm": "Nasdaq Stockholm",
+             "Tokyo": "Tokyo SE", "Warsaw": "Warsaw SE", "XETRA": "Xetra (Frankfurt)", "LSE": "LSE (London)"}
+
+
+def exchange_name(x):
+    return EXCHANGES.get(str(x), str(x)) if x else "n/a"
 
 
 def aud(v, dp=2, prefix="A$"):
@@ -170,7 +190,14 @@ def copper_section(s):
     """Copper price, ETF copper beta and bear/bull scenarios."""
     if s.get("copper_beta_weighted") is None and s.get("copper_price") is None:
         return []
-    out = [section("Copper sensitivity", "2-year weekly copper beta &middot; market-price sensitivity, not an earnings forecast")]
+    weeks, window = s.get("copper_beta_weeks") or 156, s.get("copper_beta_window")
+    out = [section("Copper sensitivity", "market-price sensitivity")]
+    out.append(f'<tr><td style="padding:0 {GUT}px {GAP * 2}px"><table width="100%" cellpadding="0" cellspacing="0" '
+               f'style="background:#fbf3ec;border-left:4px solid {COPPER};border-radius:4px"><tr>'
+               f'<td style="padding:10px 14px;{FONT};font-size:13px;color:{INK};line-height:1.5">'
+               f'<b>Horizon: 1 week.</b> Every move below is the estimated share-price move in the <b>same week</b> as the '
+               f'copper move. Betas are estimated from <b>3 years of weekly returns</b> ({weeks} weeks'
+               f'{", " + escape(window) if window else ""}). Valuations use this morning&rsquo;s earnings, debt and FX (refreshed every day from the latest financial statements, analyst forecasts and FX rates on Yahoo Finance); the scenario changes only the copper price.</td></tr></table></td></tr>')
     cu, wk = s.get("copper_price"), s.get("copper_week_change")
     cu_txt = f"US${cu:,.2f}" if isinstance(cu, (int, float)) else "n/a"
     cov = s.get("copper_beta_coverage")
@@ -180,8 +207,8 @@ def copper_section(s):
                    tile("Copper (US$/lb)", cu_txt, copper_note(s, wk)),
                    tile("ETF copper beta", beta_txt(s.get("copper_beta_weighted")),
                         f'{cov * 100:.0f}% of fund covered' if isinstance(cov, (int, float)) else ""),
-                   tile("If copper moves &plusmn;10%", pct(sc.get("+10%"), 1, False),
-                        f'ETF move &middot; &minus;10% copper: {pct(sc.get("-10%"), 1, False)}')])
+                   tile("If copper moves &plusmn;10% in a week", pct(sc.get("+10%"), 1, False),
+                        f'ETF move that week &middot; &minus;10% copper: {pct(sc.get("-10%"), 1, False)}')])
                + '</tr></table></td></tr>')
     th = f'style="padding:8px 10px;{FONT};font-size:11px;color:#ffffff;background:{NAVY};text-align:right;white-space:nowrap"'
     td = f'style="padding:8px 10px;{FONT};font-size:12px;color:{INK};border-bottom:1px solid {LINE};text-align:right;white-space:nowrap"'
@@ -193,7 +220,7 @@ def copper_section(s):
     table = (f'<table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;border:1px solid {LINE}">'
              + "<tr>" + "".join(f"<th {th}>{h}</th>" for h in heads) + "</tr>"
              + f'<tr><td {tdl}>Copper price</td>' + "".join(f"<td {td}>{v}</td>" for v in price_row) + "</tr>"
-             + f'<tr><td {tdl}>Est. ETF move</td>' + "".join(f"<td {td}>{v}</td>" for v in move_row) + "</tr></table>")
+             + f'<tr><td {tdl}>Est. ETF move (same week)</td>' + "".join(f"<td {td}>{v}</td>" for v in move_row) + "</tr></table>")
     top = s.get("copper_top_beta") or []
     top_rows = ""
     for t in top:
@@ -206,7 +233,7 @@ def copper_section(s):
                      f'border-bottom:1px solid {LINE};white-space:nowrap">&beta; {beta_txt(t.get("beta"))} '
                      f'<span style="font-weight:400;color:{MUTED};font-size:11px">{r2}</span></td></tr>')
     out.append(f'<tr><td style="height:{GAP * 2}px;font-size:0;line-height:0">&nbsp;</td></tr>')
-    out.append(two_col(label("ETF scenarios") + table,
+    out.append(two_col(label("ETF scenarios &middot; 1-week horizon") + table,
                        label("Most copper-sensitive holdings") +
                        f'<table width="100%" cellpadding="0" cellspacing="0">{top_rows}</table>'))
     return out
@@ -225,41 +252,73 @@ def holdings_source():
 
 
 def sources_block(data, s, hs):
-    """'Sources' footer listing where every figure in the email comes from."""
+    """'Sources & method' footer: where every figure comes from and how it is checked."""
     li = f'style="padding:3px 0;{FONT};font-size:11px;color:{MUTED};line-height:1.5"'
     a = f'style="color:{MUTED}"'
+    yahoo = f'<a href="https://finance.yahoo.com" {a}>Yahoo Finance</a> (via the yfinance Python library)'
     items = [
-        f'<b>Share prices, financial statements, analyst consensus EPS and FX rates:</b> '
-        f'<a href="https://finance.yahoo.com" {a}>Yahoo Finance</a> via the yfinance Python library. Each price is the '
-        f'latest official close on the stock&rsquo;s home exchange; data refreshed {escape(str(data.get("updated")))}.',
+        f'<b>Share prices:</b> {yahoo} &ndash; the latest official close on each stock&rsquo;s home exchange '
+        f'(date shown under each price). Refreshed {escape(str(data.get("updated")))}.',
+        f'<b>Trailing P/E, forward P/E and EV/EBITDA:</b> the figures Yahoo Finance publishes on each stock&rsquo;s '
+        f'Statistics page, used whenever available. Exception: for companies that report in a different currency from the '
+        f'one they trade in, Yahoo&rsquo;s EV/EBITDA mixes the two currencies, so the model&rsquo;s figure is used. '
+        f'Where Yahoo&rsquo;s figure isn&rsquo;t used (marked *), the model calculates it: '
+        f'price &divide; EPS for the last 12 months (trailing), price &divide; analyst consensus EPS for next financial year '
+        f'(forward), enterprise value &divide; EBITDA for the last 12 months.',
+        f'<b>Current P/E:</b> Yahoo doesn&rsquo;t publish one, so the model calculates price &divide; analyst consensus EPS '
+        f'for this financial year. Consensus = the average of brokers&rsquo; forecasts on Yahoo Finance&rsquo;s Analysis page '
+        f'(Yahoo licenses these from third-party estimate providers); the number of analysts is in the attached model.',
+        f'<b>Market cap and EV:</b> share count, debt, cash and minority interests from the latest financial statements via '
+        f'{yahoo}; converted to A$ at Yahoo FX rates.',
+        '<b>Negative multiples:</b> a loss-making company has no meaningful P/E or EV/EBITDA, so it is shown as a red dash '
+        f'({RED_DASH}) and left out of the fund averages. This is re-checked every morning and the figure comes back '
+        'automatically once earnings are positive.',
+        '<b>Data checks:</b> every morning Yahoo&rsquo;s published multiples are compared with the model&rsquo;s own '
+        'calculation and flagged if more than 30% apart. Single-analyst consensus, P/E above 100x, big forecast earnings '
+        'swings, stale prices and old statements are also flagged.',
+        '<b>Fund multiples:</b> weight-based harmonic average of the positive multiples (the small figure includes loss-makers).',
     ]
     if s.get("copper_price") is not None:
         items.append(
             f'<b>Copper price:</b> COMEX copper futures (continuous front-month, US$/lb) from '
             f'<a href="https://www.google.com/finance/quote/HGW00:COMEX" {a}>Google Finance (COMEX: HGW00)</a>'
-            f' &mdash; {escape(str(s.get("copper_price_source") or ""))}. '
-            f'The 2-year weekly copper history used for the '
-            f'betas is the same COMEX contract from Yahoo Finance (HG=F).')
-        items.append('<b>Copper beta:</b> model calculation &ndash; ordinary least squares regression of each holding&rsquo;s '
-                     'weekly return on the COMEX copper futures return over the last 2 years (104 weeks).')
+            f' &mdash; {escape(str(s.get("copper_price_source") or ""))}.')
+        items.append('<b>Copper beta:</b> ordinary least squares regression of each holding&rsquo;s weekly return '
+                     '(own currency, dividend-adjusted) on the weekly return of COMEX copper futures (Yahoo HG=F) over the last '
+                     '3 years (156 weeks, Friday to Friday). Horizon: the estimated share-price move in the same week as the '
+                     'copper move. Valuations use this morning&rsquo;s earnings, debt and FX (refreshed every day from the latest financial statements, analyst forecasts and FX rates on Yahoo Finance); a copper scenario changes only the share price.')
     src = holdings_source()
     items.append(f'<b>Holdings and weights:</b> {escape(src)}' if src else
                  '<b>Holdings and weights:</b> ETF Shares CPPR full holdings table (Holdings sheet of the attached model).')
-    brokers = sorted({f'{x["company"]} &ndash; {escape(str(x["broker_nav_source"]))}' for x in hs
-                      if x.get("broker_nav") and x.get("broker_nav_source")})
-    if brokers:
-        items.append("<b>Broker NAV:</b> " + "; ".join(brokers) + ".")
-    items.append('<b>Valuation multiples:</b> model calculations from the above (P/E, EV/EBITDA and P/NAV per holding; '
-                 'ETF figures are weight-based harmonic averages of positive multiples).')
     body = "".join(f"<tr><td {li}>{i}</td></tr>" for i in items)
-    return [section("Sources"),
+    return [section("Sources & method"),
             f'<tr><td style="padding:0 {GUT}px 8px"><table width="100%" cellpadding="0" cellspacing="0">{body}</table></td></tr>']
 
 
+def checks_block(hs):
+    """Holdings whose data failed or was flagged by this morning's checks."""
+    rows = []
+    for x in sorted(hs, key=lambda r: r.get("weight") or 0, reverse=True):
+        notes = []
+        if (x.get("status") or "OK") != "OK":
+            notes.append(str(x["status"]))
+        if x.get("checks") and x["checks"] != "OK":
+            notes.append(str(x["checks"]))
+        if notes:
+            rows.append(f'<tr><td style="padding:5px 0;{FONT};font-size:12px;color:{INK};border-bottom:1px solid {LINE};'
+                        f'vertical-align:top;white-space:nowrap;padding-right:14px"><b>{escape(x["company"])}</b></td>'
+                        f'<td style="padding:5px 0;{FONT};font-size:12px;color:{MUTED};border-bottom:1px solid {LINE}">'
+                        f'{escape("; ".join(notes))}</td></tr>')
+    if not rows:
+        return []
+    return [section("Data checks", "flagged by this morning&rsquo;s checks"),
+            f'<tr><td style="padding:0 {GUT}px"><table width="100%" cellpadding="0" cellspacing="0">{"".join(rows)}</table></td></tr>']
+
+
 def holdings_table(hs):
-    cols = [("#", "center"), ("Company", "left"), ("Weight", "right"), ("Price", "right"), ("Mkt cap A$m", "right"),
-            ("EV A$m", "right"), ("Trail P/E", "right"), ("Curr P/E", "right"), ("Fwd P/E", "right"),
-            ("EV/EBITDA", "right"), ("P/NAV", "right"), ("Cu &beta;", "right")]
+    cols = [("#", "center"), ("Company", "left"), ("Weight", "right"), ("Price A$", "right"), ("Mkt cap A$m", "right"),
+            ("EV A$m", "right"), ("Trail P/E", "right"), ("Curr P/E", "right"), ("Fwd P/E<br>local ccy", "right"),
+            ("EV/EBITDA", "right"), ("Cu &beta;", "right")]
     head = "".join(f'<th align="{a}" style="padding:9px 6px;{FONT};font-size:11px;font-weight:600;color:#ffffff;'
                    f'background:{NAVY};white-space:nowrap">{c}</th>' for c, a in cols)
     rows = []
@@ -269,13 +328,16 @@ def holdings_table(hs):
         badge = (f' <span style="background:{COPPER};color:#fff;font-size:9px;font-weight:600;padding:1px 5px;'
                  f'border-radius:8px;vertical-align:1px">NEW RESULTS</span>') if x.get("new_results") else ""
         name = (f'<span style="font-weight:600">{escape(x["company"])}</span>{badge}<br>'
-                f'<span style="font-size:10px;color:{MUTED}">{escape(str(x.get("ticker") or ""))} · {escape(str(x.get("country") or ""))}</span>')
+                f'<span style="font-size:10px;color:{MUTED}">{escape(str(x.get("ticker") or ""))} · '
+                f'{escape(exchange_name(x.get("exchange")))} ({escape(str(x.get("currency") or ""))})</span>')
         w = f'{x["weight"] * 100:.1f}%' if isinstance(x.get("weight"), (int, float)) else "n/a"
         cd = x.get("close_date")
         price = aud(x.get("price_aud")) + (f'<br><span style="font-size:10px;color:{MUTED}">close {nice_date(cd)}</span>' if cd else "")
         vals = [str(i), name, w, price, aud(x.get("equity_value_aud_m"), 0, ""),
-                aud(x.get("enterprise_value_aud_m"), 0, ""), cell_x(x.get("pe_trailing")), cell_x(x.get("pe_current")),
-                cell_x(x.get("pe_forward")), cell_x(x.get("ev_ebitda")), cell_x(x.get("p_nav")),
+                aud(x.get("enterprise_value_aud_m"), 0, ""), cell_src(x, "pe_trailing"), cell_x(x.get("pe_current")),
+                cell_src(x, "pe_forward") + (f'<br><span style="font-size:10px;color:{MUTED}">{escape(str(x.get("currency")))}</span>'
+                                             if isinstance(x.get("pe_forward"), (int, float)) and x.get("currency") else ""),
+                cell_src(x, "ev_ebitda"),
                 beta_txt(x.get("copper_beta"))]
         rows.append(f'<tr style="background:{bg}">' + "".join(
             f'<td align="{a}" {td}>{v}</td>' for v, (_, a) in zip(vals, cols)) + "</tr>")
@@ -316,7 +378,7 @@ def build_html(data):
             f'<div style="{HFONT};font-size:34px;font-weight:700;color:#ffffff;padding-top:8px;line-height:1.15">'
             f'{escape(code)} &ndash; Global Copper Miners</div>'
             f'<div style="{HFONT};font-size:14px;font-style:italic;color:#ffffff;padding-top:12px">{today} &nbsp;|&nbsp; '
-            f'All values in AUD &nbsp;|&nbsp; <span style="white-space:nowrap">refreshed {escape(str(data.get("updated")))}</span></div>'
+            f'All values in AUD except forward P/E (local currency) &nbsp;|&nbsp; <span style="white-space:nowrap">refreshed {escape(str(data.get("updated")))}</span></div>'
             f'</td><td align="right" valign="top">{button}</td></tr></table>'
             # section heading with white pill
             f'<table cellpadding="0" cellspacing="0" style="margin:32px 0 14px 0"><tr>'
@@ -326,16 +388,17 @@ def build_html(data):
             f'<table width="100%" cellpadding="0" cellspacing="0"><tr>'
             + tile_cells([stile("Trailing P/E", cell_x(s.get("pe_trailing_weighted")), cov("pe_trailing")),
                           stile("Current P/E (FY0)", cell_x(s.get("pe_current_weighted")), cov("pe_current")),
-                          stile("Forward P/E (FY1)", cell_x(s.get("pe_forward_weighted")), cov("pe_forward"))])
+                          stile("Forward P/E (FY1, local ccy)", cell_x(s.get("pe_forward_weighted")), cov("pe_forward"))])
             + '</tr><tr>'
             + tile_cells([stile("EV / EBITDA", cell_x(s.get("ev_ebitda_weighted")), cov("ev_ebitda")),
-                          stile("P / NAV (book)", cell_x(s.get("p_nav_weighted")), cov("p_nav")),
+                          stile("Loss-making", f'{s.get("loss_making")} holdings',
+                                f'{(s.get("loss_making_weight") or 0) * 100:.0f}% of the fund &middot; P/E shown as &ndash;'),
                           stile("Fund value", f'A${fund / 1e6:,.1f}m' if isinstance(fund, (int, float)) else "n/a",
                                 f'{s.get("holdings")} holdings')])
             + f'</tr></table>'
             f'<div style="{HFONT};font-size:12px;color:#c9d2e3;padding:6px 0 0">Headline = profitable holdings; small figure incl. loss-makers '
             f'&middot; {s.get("with_data")}/{s.get("holdings")} holdings with data &middot; '
-            f'{s.get("loss_making")} loss-making &middot; Excel model attached</div>'
+            f'{s.get("loss_making")} loss-making (P/E shown as a red dash) &middot; Excel model attached</div>'
             f'</td></tr>')
 
         out.extend(copper_section(s))
@@ -345,19 +408,20 @@ def build_html(data):
             v = [x for x in hs if isinstance(x.get(key), (int, float)) and x[key] > 0]
             return sorted(v, key=lambda x: x[key])[:n]
         out.append(section("Valuation highlights", "lowest positive multiples in the fund"))
-        out.append(two_col(mini_rank("Cheapest on forward P/E", lowest("pe_forward"), "pe_forward"),
+        out.append(two_col(mini_rank("Cheapest on forward P/E (local ccy)", lowest("pe_forward"), "pe_forward"),
                            mini_rank("Cheapest on EV / EBITDA", lowest("ev_ebitda"), "ev_ebitda")))
 
         # -- all holdings
-        out.append(section(f"All {len(hs)} holdings", "Ranked by weight &middot; prices and values in A$ &middot; red = negative (loss-making, "
-                                                        "excluded from fund averages) &middot; Cu &beta; = copper beta &middot; n/a = no data"))
+        out.append(section(f"All {len(hs)} holdings", "Ranked by weight &middot; <b>everything in A$ except forward P/E, which is in each "
+                                                        "stock&rsquo;s local currency on its home exchange</b> (exchange and currency under "
+                                                        "each name) &middot; red &ndash; = loss-making "
+                                                        "(excluded from fund averages) &middot; Cu &beta; = 3-year weekly copper beta "
+                                                        "&middot; trailing P/E, forward P/E and EV/EBITDA as published by Yahoo Finance; "
+                                                        "* = calculated by the model (Yahoo has no figure, or its EV/EBITDA mixes currencies); current P/E always "
+                                                        "calculated &middot; n/a = no data"))
         out.append(holdings_table(hs))
 
-        problems = [x for x in hs if (x.get("status") or "") != "OK"]
-        if problems:
-            out.append(f'<tr><td style="padding:14px {GUT}px 0;{FONT};font-size:11px;color:#8a5a00">'
-                       f'<b>Data notes:</b> ' + escape("; ".join(f'{x["company"]} – {x.get("status")}' for x in problems))
-                       + '</td></tr>')
+        out.extend(checks_block(hs))
 
         out.extend(sources_block(data, s, hs))
 

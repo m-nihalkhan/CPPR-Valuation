@@ -334,6 +334,24 @@ def fetch_copper(prev):
 
 
 # --------------------------------------------------------------------------- metrics (mirror of the Valuation sheet formulas)
+FWD_TOL = 0.30   # forward P/E: model vs Yahoo this far apart (either way) -> Yahoo's figure is used
+
+
+def forward_pe(model, yahoo):
+    """Forward P/E workflow: 1) calculate in the model (A$ price ÷ next-year consensus EPS in A$),
+    2) check against Yahoo's published forward P/E, 3) if they differ, use the simple mean of the two,
+    4) if they are 30% or more apart (either way), use Yahoo's figure. Returns (value, source)."""
+    m = model if isinstance(model, (int, float)) else None
+    y = yahoo if isinstance(yahoo, (int, float)) else None
+    if m is not None and y is not None:
+        if y != 0 and abs(m - y) >= FWD_TOL * abs(y):
+            return y, "Yahoo (30%+ apart)"
+        return (m + y) / 2, "Average"
+    if y is not None:
+        return y, "Yahoo"
+    return model, "Model"
+
+
 def metrics(d, weight):
     def ratio(a, b):
         if a is None or b is None:
@@ -354,7 +372,7 @@ def metrics(d, weight):
         return (y, "Yahoo") if isinstance(y, (int, float)) else (calc, "Model")
 
     pe_t, pe_t_src = pick(d.get("y_pe"), ratio(p, d.get("eps_ttm")))
-    pe_f, pe_f_src = pick(d.get("y_fpe"), ratio(p, d.get("eps_fy1")))
+    pe_f, pe_f_src = forward_pe(ratio(p, d.get("eps_fy1")), num(d.get("y_fpe")))
     # Yahoo's EV/EBITDA divides an EV in the trading currency by EBITDA in the reporting currency, so it is
     # only usable when the two are the same currency; otherwise the model's (currency-matched) figure is used.
     same_ccy = d.get("fin_ccy") == d.get("ccy")
@@ -431,7 +449,10 @@ def validate(rec, now):
         if yk == "y_ev_ebitda" and rec.get("fin_ccy") != rec.get("ccy"):
             continue                       # Yahoo's figure mixes currencies here and isn't used
         if ours and theirs and ours > 0 and theirs > 0 and abs(ours / theirs - 1) > CHECK_TOL:
-            notes.append(f"{label}: Yahoo publishes {theirs:.1f}x (used); the model's own calculation gives {ours:.1f}x")
+            if label == "Forward P/E":
+                notes.append(f"Forward P/E: model {ours:.1f}x vs Yahoo {theirs:.1f}x – 30%+ apart, so Yahoo's figure is used")
+            else:
+                notes.append(f"{label}: Yahoo publishes {theirs:.1f}x (used); the model's own calculation gives {ours:.1f}x")
     # soft checks (kept, flagged)
     for key, nk, label in (("eps_fy0", "n_analysts_fy0", "Current-year"), ("eps_fy1", "n_analysts_fy1", "Next-year")):
         n = rec.get(nk)
@@ -479,10 +500,10 @@ def update_model_layout(wb):
         clear_hide(va, ("S", "T", "U", "AC", "AD"), 4, 154)
         # column R (was book NAV): the exchange and currency the forward P/E is in
         hdr = va["Q4"]
-        va["R4"] = "Exchange (currency) – fwd P/E basis"
+        va["R4"] = "Exchange (listing currency)"
         va["R4"].font, va["R4"].fill = hdr.font.copy(), hdr.fill.copy()
         va["R4"].alignment = hdr.alignment.copy()
-        va["Q4"] = "Forward P/E (local ccy)"
+        va["Q4"] = "Forward P/E (model/Yahoo)"
         va.column_dimensions["R"].hidden = False
         va.column_dimensions["R"].width = 22
         for r in range(5, 155):
@@ -502,13 +523,20 @@ def update_model_layout(wb):
             va[f"N{r}"] = (f'=IF(ISNUMBER($F{r}),IFERROR(IF(AND(ISNUMBER(INDEX(Data!$V:$V,$F{r})),'
                            f'INDEX(Data!$E:$E,$F{r})=INDEX(Data!$F:$F,$F{r})),INDEX(Data!$V:$V,$F{r}),{ev_calc}),' + tail)
             va[f"O{r}"] = yahoo_first("T", calc_pe("J"))       # trailing: Yahoo, else price / trailing EPS
-            va[f"Q{r}"] = yahoo_first("U", calc_pe("L"))       # forward: Yahoo, else price / next-FY consensus EPS
+            # forward P/E workflow: model (A$ price ÷ next-FY EPS in A$) -> check vs Yahoo -> simple mean if they differ
+            # -> Yahoo's figure if 30%+ apart either way; whichever exists if only one does
+            m = (f'IF(ISNUMBER(INDEX(Data!$L:$L,$F{r})),IF(INDEX(Data!$L:$L,$F{r})*$AI{r}<>0,'
+                 f'$G{r}/(INDEX(Data!$L:$L,$F{r})*$AI{r}),"NM"),"n/a")')
+            y = f'INDEX(Data!$U:$U,$F{r})'
+            va[f"Q{r}"] = (f'=IF(ISNUMBER($F{r}),IFERROR(IF(AND(ISNUMBER({y}),ISNUMBER({m})),'
+                           f'IF(ABS({m}-{y})>=0.3*ABS({y}),{y},({m}+{y})/2),IF(ISNUMBER({y}),{y},{m})),' + tail)
             for col in ("N", "O", "P", "Q"):
                 va[f"{col}{r}"].number_format = NEG_MULT
         va["B2"] = ("All formulas. Values in Australian dollars (latest Yahoo FX); m = millions. Negative multiple = "
                     "loss-making: shown as a red dash and excluded from ETF averages (reinstated automatically once positive). "
-                    "Everything is in A$ EXCEPT forward P/E, which is in each stock's local currency on its home exchange (column R). "
-                    "Trailing P/E, forward P/E and EV/EBITDA = Yahoo Finance's published figure where available, otherwise "
+                    "All values in A$; multiples are ratios, so they are the same in any currency (price and earnings always matched). "
+                    "Forward P/E: calculated here, checked against Yahoo's published figure – simple mean of the two, or Yahoo's "
+                    "figure if they are 30%+ apart. Trailing P/E and EV/EBITDA: Yahoo's published figure where available, otherwise "
                     "calculated here; current P/E is always calculated. NM = zero denominator; n/a = no data.")
     if "Holdings" in wb.sheetnames:
         clear_hide(wb["Holdings"], ("H", "I"), 4, 154)
@@ -542,8 +570,8 @@ def update_model_layout(wb):
         d = wb["Dashboard"]
         for ref in ("F8", "F9", "F10", "F11"):
             d[ref].number_format = NEG_MULT
-        d["E10"] = "Forward P/E (next FY, local ccy)"
-        d["H18"] = "Forward P/E (next FY, local ccy)"
+        d["E10"] = "Forward P/E (next FY est.)"
+        d["H18"] = "Forward P/E (next FY est.)"
         d["B13"] = "Listed currency / exchange"
         d["C13"] = ('=IF($F$4="","",INDEX(Valuation!$H:$H,$F$4)&IFERROR(" – "&INDEX(Data!$AA:$AA,'
                     'MATCH($C$9,Data!$A:$A,0)),""))')
@@ -582,11 +610,12 @@ def update_model_layout(wb):
                      "last 12 months from the company's reported results.")
         cv["C15"] = ("Price ÷ analyst consensus EPS for the current financial year: the mean of the brokers' forecasts as "
                      "published by Yahoo Finance (estimate '0y'); analyst count on the Data sheet.")
-        cv["C16"] = ("Yahoo Finance's published forward P/E (Statistics page). If Yahoo has none: price ÷ analyst consensus "
-                     "EPS for next financial year (Yahoo estimate '+1y'); analyst count on the Data sheet. Always in the stock's "
-                     "LOCAL currency on its home exchange (Valuation column R) – the only figure not in A$.")
-        cv["B26"], cv["C26"] = "Currency", ("Everything is in A$ (latest Yahoo FX) EXCEPT forward P/E, which is in each stock's "
-                                            "local currency on its home exchange (price and EPS both in the listing currency).")
+        cv["C16"] = ("1) Calculated in the model: A$ price ÷ analyst consensus EPS for next financial year in A$ (Yahoo estimate "
+                     "'+1y'). 2) Checked against Yahoo Finance's published forward P/E. 3) If they differ, the simple mean of the "
+                     "two is used. 4) If they are 30% or more apart (either way), Yahoo's figure is used. If only one exists, that "
+                     "one is used. Analyst count on the Data sheet.")
+        cv["B26"], cv["C26"] = "Currency", ("All values in A$ (latest Yahoo FX). Multiples (P/E, EV/EBITDA) are ratios, so they "
+                                            "are the same in any currency; price and earnings are always matched to one currency.")
         cv["C19"] = ("Yahoo Finance's published EV/EBITDA (Statistics page) for companies that report in the currency they "
                      "trade in. Otherwise (Yahoo's figure mixes currencies), or if Yahoo has none: enterprise value ÷ EBITDA, "
                      "last 12 months, all in one currency.")

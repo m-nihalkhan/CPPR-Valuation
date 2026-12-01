@@ -102,8 +102,10 @@ def cell_x(v):
 def cell_src(x, key):
     """Multiple with a small * when the model calculated it because Yahoo publishes none."""
     v = x.get(key)
-    mark = (f'<sup style="color:{MUTED};font-size:9px">*</sup>'
-            if x.get(f"{key}_source") == "Model" and isinstance(v, (int, float)) and v > 0 else "")
+    src = x.get(f"{key}_source")
+    sym = "*" if src == "Model" else ("&dagger;" if src == "Yahoo (30%+ apart)" else "")
+    mark = (f'<sup style="color:{MUTED};font-size:9px">{sym}</sup>'
+            if sym and isinstance(v, (int, float)) and v > 0 else "")
     return cell_x(v) + mark
 
 
@@ -259,12 +261,14 @@ def sources_block(data, s, hs):
     items = [
         f'<b>Share prices:</b> {yahoo} &ndash; the latest official close on each stock&rsquo;s home exchange '
         f'(date shown under each price). Refreshed {escape(str(data.get("updated")))}.',
-        f'<b>Trailing P/E, forward P/E and EV/EBITDA:</b> the figures Yahoo Finance publishes on each stock&rsquo;s '
+        f'<b>Forward P/E:</b> (1) calculated by the model: A$ price &divide; analyst consensus EPS for next financial year in A$; '
+        f'(2) checked against the forward P/E Yahoo Finance publishes; (3) if they differ, the simple mean of the two is used; '
+        f'(4) if they are 30% or more apart either way, Yahoo&rsquo;s figure is used (&dagger;). If only one exists, that one is used.',
+        f'<b>Trailing P/E and EV/EBITDA:</b> the figures Yahoo Finance publishes on each stock&rsquo;s '
         f'Statistics page, used whenever available. Exception: for companies that report in a different currency from the '
         f'one they trade in, Yahoo&rsquo;s EV/EBITDA mixes the two currencies, so the model&rsquo;s figure is used. '
         f'Where Yahoo&rsquo;s figure isn&rsquo;t used (marked *), the model calculates it: '
-        f'price &divide; EPS for the last 12 months (trailing), price &divide; analyst consensus EPS for next financial year '
-        f'(forward), enterprise value &divide; EBITDA for the last 12 months.',
+        f'price &divide; EPS for the last 12 months (trailing), enterprise value &divide; EBITDA for the last 12 months.',
         f'<b>Current P/E:</b> Yahoo doesn&rsquo;t publish one, so the model calculates price &divide; analyst consensus EPS '
         f'for this financial year. Consensus = the average of brokers&rsquo; forecasts on Yahoo Finance&rsquo;s Analysis page '
         f'(Yahoo licenses these from third-party estimate providers); the number of analysts is in the attached model.',
@@ -317,7 +321,7 @@ def checks_block(hs):
 
 def holdings_table(hs):
     cols = [("#", "center"), ("Company", "left"), ("Weight", "right"), ("Price A$", "right"), ("Mkt cap A$m", "right"),
-            ("EV A$m", "right"), ("Trail P/E", "right"), ("Curr P/E", "right"), ("Fwd P/E<br>local ccy", "right"),
+            ("EV A$m", "right"), ("Trail P/E", "right"), ("Curr P/E", "right"), ("Fwd P/E", "right"),
             ("EV/EBITDA", "right"), ("Cu &beta;", "right")]
     head = "".join(f'<th align="{a}" style="padding:9px 6px;{FONT};font-size:11px;font-weight:600;color:#ffffff;'
                    f'background:{NAVY};white-space:nowrap">{c}</th>' for c, a in cols)
@@ -335,8 +339,7 @@ def holdings_table(hs):
         price = aud(x.get("price_aud")) + (f'<br><span style="font-size:10px;color:{MUTED}">close {nice_date(cd)}</span>' if cd else "")
         vals = [str(i), name, w, price, aud(x.get("equity_value_aud_m"), 0, ""),
                 aud(x.get("enterprise_value_aud_m"), 0, ""), cell_src(x, "pe_trailing"), cell_x(x.get("pe_current")),
-                cell_src(x, "pe_forward") + (f'<br><span style="font-size:10px;color:{MUTED}">{escape(str(x.get("currency")))}</span>'
-                                             if isinstance(x.get("pe_forward"), (int, float)) and x.get("currency") else ""),
+                cell_src(x, "pe_forward"),
                 cell_src(x, "ev_ebitda"),
                 beta_txt(x.get("copper_beta"))]
         rows.append(f'<tr style="background:{bg}">' + "".join(
@@ -378,7 +381,7 @@ def build_html(data):
             f'<div style="{HFONT};font-size:34px;font-weight:700;color:#ffffff;padding-top:8px;line-height:1.15">'
             f'{escape(code)} &ndash; Global Copper Miners</div>'
             f'<div style="{HFONT};font-size:14px;font-style:italic;color:#ffffff;padding-top:12px">{today} &nbsp;|&nbsp; '
-            f'All values in AUD except forward P/E (local currency) &nbsp;|&nbsp; <span style="white-space:nowrap">refreshed {escape(str(data.get("updated")))}</span></div>'
+            f'All values in AUD &nbsp;|&nbsp; <span style="white-space:nowrap">refreshed {escape(str(data.get("updated")))}</span></div>'
             f'</td><td align="right" valign="top">{button}</td></tr></table>'
             # section heading with white pill
             f'<table cellpadding="0" cellspacing="0" style="margin:32px 0 14px 0"><tr>'
@@ -388,7 +391,7 @@ def build_html(data):
             f'<table width="100%" cellpadding="0" cellspacing="0"><tr>'
             + tile_cells([stile("Trailing P/E", cell_x(s.get("pe_trailing_weighted")), cov("pe_trailing")),
                           stile("Current P/E (FY0)", cell_x(s.get("pe_current_weighted")), cov("pe_current")),
-                          stile("Forward P/E (FY1, local ccy)", cell_x(s.get("pe_forward_weighted")), cov("pe_forward"))])
+                          stile("Forward P/E (FY1)", cell_x(s.get("pe_forward_weighted")), cov("pe_forward"))])
             + '</tr><tr>'
             + tile_cells([stile("EV / EBITDA", cell_x(s.get("ev_ebitda_weighted")), cov("ev_ebitda")),
                           stile("Loss-making", f'{s.get("loss_making")} holdings',
@@ -408,17 +411,16 @@ def build_html(data):
             v = [x for x in hs if isinstance(x.get(key), (int, float)) and x[key] > 0]
             return sorted(v, key=lambda x: x[key])[:n]
         out.append(section("Valuation highlights", "lowest positive multiples in the fund"))
-        out.append(two_col(mini_rank("Cheapest on forward P/E (local ccy)", lowest("pe_forward"), "pe_forward"),
+        out.append(two_col(mini_rank("Cheapest on forward P/E", lowest("pe_forward"), "pe_forward"),
                            mini_rank("Cheapest on EV / EBITDA", lowest("ev_ebitda"), "ev_ebitda")))
 
         # -- all holdings
-        out.append(section(f"All {len(hs)} holdings", "Ranked by weight &middot; <b>everything in A$ except forward P/E, which is in each "
-                                                        "stock&rsquo;s local currency on its home exchange</b> (exchange and currency under "
-                                                        "each name) &middot; red &ndash; = loss-making "
-                                                        "(excluded from fund averages) &middot; Cu &beta; = 3-year weekly copper beta "
-                                                        "&middot; trailing P/E, forward P/E and EV/EBITDA as published by Yahoo Finance; "
-                                                        "* = calculated by the model (Yahoo has no figure, or its EV/EBITDA mixes currencies); current P/E always "
-                                                        "calculated &middot; n/a = no data"))
+        out.append(section(f"All {len(hs)} holdings",
+                           "Ranked by weight &middot; all values in A$ (multiples are ratios, so the same in any currency) "
+                           "&middot; red &ndash; = loss-making (excluded from fund averages) &middot; Fwd P/E = average of the model "
+                           "and Yahoo Finance; &dagger; = Yahoo&rsquo;s figure (the two were 30%+ apart); * = model only (no Yahoo "
+                           "figure) &middot; Trail P/E and EV/EBITDA as published by Yahoo, * = calculated by the model "
+                           "&middot; Curr P/E calculated &middot; Cu &beta; = 3-year weekly copper beta &middot; n/a = no data"))
         out.append(holdings_table(hs))
 
         out.extend(checks_block(hs))

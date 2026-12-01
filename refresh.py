@@ -37,11 +37,11 @@ DATA_COLS = ["ticker", "status", "updated", "price", "ccy", "fin_ccy", "fx_fin_t
              "shares", "eps_ttm", "eps_fy0", "eps_fy1", "debt", "cash", "minority", "ebitda_ttm",
              "assets", "liabilities", "equity", "y_pe", "y_fpe", "y_ev_ebitda", "y_name",
              "stmt_date", "next_earnings", "close_date", "exchange",
-             "n_analysts_fy0", "n_analysts_fy1", "checks"]
+             "n_analysts_fy0", "n_analysts_fy1", "checks", "y_source"]
 DATA_HEADERS = {"stmt_date": "Latest statement period end", "next_earnings": "Next earnings date (Yahoo)",
                 "close_date": "Close date (home exchange)", "exchange": "Exchange",
                 "n_analysts_fy0": "Analysts – current FY EPS", "n_analysts_fy1": "Analysts – next FY EPS",
-                "checks": "Data checks (see Cover)"}
+                "checks": "Data checks (see Cover)", "y_source": "Yahoo multiples source"}
 
 # Companies whose Yahoo share count covers only the listed line. Whole-company totals (all share classes):
 #   Jiangxi Copper: 2,075,247,405 Shanghai A shares + 1,387,482,000 Hong Kong H shares (company share capital, HKEX/etnet)
@@ -52,7 +52,8 @@ TOTAL_SHARES = {"0358.HK": 3_462_729_405}
 # Data checks (validate): differences between Yahoo's figure and the model's calculation are flagged.
 CHECK_TOL = 0.30          # Yahoo's published multiple vs the model's calculation: more than 30% apart -> flagged
 MAX_PE = 100              # P/E above this: earnings close to zero – kept but flagged
-STALE_DAYS = 7            # close older than this many days: flagged
+STALE_DAYS = 7            # close older than this many days: multiples removed (n/a) and flagged – never use old prices
+STATS_MAX_AGE = 31        # Yahoo Statistics-page figures dated more than a month back are not used
 OLD_STMT_DAYS = 270       # latest financial statements older than ~9 months: flagged
 
 # Fallback local closing hour if Yahoo doesn't say whether the market is still open
@@ -212,6 +213,43 @@ def eps_to_trading(eps, fx_ft, price, ref_pe):
 
 
 # --------------------------------------------------------------------------- fetch
+def yahoo_statistics(t, q_pe, q_fpe, q_ev_ebitda, price=None, share_counts=()):
+    """Trailing P/E, forward P/E and EV/EBITDA exactly as shown on Yahoo Finance's Statistics page
+    ('Valuation measures', Current column), via yfinance's get_valuation_measures. The quote-API
+    fields (info['trailingPE'] etc.) can lag the page and Yahoo's quote-API EV/EBITDA mixes currencies,
+    so they are used only as a fallback. Returns the y_* fields plus which source they came from."""
+    as_of = None
+    try:
+        vm = (t.get_valuation_measures(freq="trailing", periods=1)
+              if hasattr(t, "get_valuation_measures") else None)
+        cur = vm["Current"] if vm is not None and not vm.empty and "Current" in vm else {}
+        dates = [c for c in (vm.columns if vm is not None else []) if c != "Current"]
+        if dates:
+            as_of = dt.datetime.strptime(dates[0], "%m/%d/%Y").date()
+    except Exception as e:
+        print(f"  Statistics page unavailable for {t.ticker} ({type(e).__name__}) – using quote fields")
+        cur = {}
+    s_pe, s_fpe, s_ev, s_mcap = (num(cur.get(k)) if len(cur) else None
+                                 for k in ("Trailing P/E", "Forward P/E", "Enterprise Value/EBITDA", "Market Cap"))
+    got = any(v is not None for v in (s_pe, s_fpe, s_ev))
+    # Freshness test: the Statistics-page market cap must match today's price x shares (within 15%).
+    # If it doesn't, the page's figures are based on an old price – don't use them.
+    stale = None
+    if got and s_mcap and price:
+        live = [price * n * k for n in share_counts if n for k in (1, 100, 0.01)]   # pence/pounds quoting
+        if live and min(abs(s_mcap / m - 1) for m in live) > 0.15:
+            stale = f"its market cap {s_mcap / 1e9:,.2f}bn doesn't match today's price x shares"
+    if got and as_of and (dt.date.today() - as_of).days > STATS_MAX_AGE:
+        stale = f"dated {as_of}"
+    if stale:
+        print(f"  Statistics page for {t.ticker} looks out of date ({stale}) – using quote fields")
+        return {"y_pe": q_pe, "y_fpe": q_fpe, "y_ev_ebitda": q_ev_ebitda,
+                "y_source": f"Quote API (Statistics page out of date: {stale})"}
+    return {"y_pe": s_pe if got else q_pe, "y_fpe": s_fpe if got else q_fpe,
+            "y_ev_ebitda": s_ev if got else q_ev_ebitda,
+            "y_source": (f"Statistics page (as of {as_of})" if as_of else "Statistics page") if got else "Quote API"}
+
+
 def fetch(ticker):
     t = yf.Ticker(ticker)
     info = t.info or {}
@@ -288,7 +326,7 @@ def fetch(ticker):
         "assets": latest(bs, "Total Assets"),
         "liabilities": latest(bs, "Total Liabilities Net Minority Interest"),
         "equity": latest(bs, "Stockholders Equity", "Common Stock Equity"),
-        "y_pe": y_pe, "y_fpe": y_fpe, "y_ev_ebitda": num(info.get("enterpriseToEbitda")),
+        **yahoo_statistics(t, y_pe, y_fpe, num(info.get("enterpriseToEbitda")), price, [shares] + s_all),
         "y_name": info.get("longName") or info.get("shortName"),
         "stmt_date": period_end(bs, q_is, a_is),
         "next_earnings": next_earnings_date(t),
@@ -375,8 +413,8 @@ def metrics(d, weight):
     pe_f, pe_f_src = forward_pe(ratio(p, d.get("eps_fy1")), num(d.get("y_fpe")))
     # Yahoo's EV/EBITDA divides an EV in the trading currency by EBITDA in the reporting currency, so it is
     # only usable when the two are the same currency; otherwise the model's (currency-matched) figure is used.
-    same_ccy = d.get("fin_ccy") == d.get("ccy")
-    ev_e, ev_e_src = pick(d.get("y_ev_ebitda") if same_ccy else None, ratio(ev, ebitda) if ev is not None else None)
+    usable = str(d.get("y_source") or "").startswith("Statistics page") or d.get("fin_ccy") == d.get("ccy")
+    ev_e, ev_e_src = pick(d.get("y_ev_ebitda") if usable else None, ratio(ev, ebitda) if ev is not None else None)
     out.update({
         "price": p, "currency": d["ccy"], "price_aud": p * aud if aud else None, "fx_to_aud": aud,
         "equity_value_m": eq, "net_debt_m": nd, "minority_m": mi, "enterprise_value_m": ev,
@@ -446,7 +484,8 @@ def validate(rec, now):
                             ("Forward P/E", pe(rec.get("eps_fy1")), "y_fpe"),
                             ("EV/EBITDA", ev / ebitda if ev and ebitda else None, "y_ev_ebitda")):
         theirs = num(rec.get(yk))
-        if yk == "y_ev_ebitda" and rec.get("fin_ccy") != rec.get("ccy"):
+        if (yk == "y_ev_ebitda" and not str(rec.get("y_source") or "").startswith("Statistics page")
+                and rec.get("fin_ccy") != rec.get("ccy")):
             continue                       # Yahoo's figure mixes currencies here and isn't used
         if ours and theirs and ours > 0 and theirs > 0 and abs(ours / theirs - 1) > CHECK_TOL:
             if label == "Forward P/E":
@@ -467,7 +506,7 @@ def validate(rec, now):
     t, f = rec.get("eps_ttm"), rec.get("eps_fy1")
     if isinstance(t, (int, float)) and isinstance(f, (int, float)) and t > 0 and f > 0 and max(t / f, f / t) > 4:
         notes.append("Earnings forecast to change more than 4x vs the last 12 months – check for one-off items")
-    for key, limit, text in (("close_date", STALE_DAYS, "Price is {d} days old (close {v})"),
+    for key, limit, text in (("close_date", STALE_DAYS, "Price is {d} days old (close {v}) – multiples removed until a fresh price arrives"),
                              ("stmt_date", OLD_STMT_DAYS, "Latest financial statements are for the period to {v}")):
         v = rec.get(key)
         try:
@@ -476,6 +515,9 @@ def validate(rec, now):
             d = None
         if d is not None and d > limit:
             notes.append(text.format(d=d, v=str(v)[:10]))
+            if key == "close_date":          # never value the fund on an old price
+                for k in ("eps_ttm", "eps_fy0", "eps_fy1", "ebitda_ttm", "y_pe", "y_fpe", "y_ev_ebitda"):
+                    rec[k] = None
     rec["checks"] = "; ".join(notes) if notes else "OK"
 
 
@@ -521,7 +563,8 @@ def update_model_layout(wb):
             ev_calc = f'IF(ISNUMBER($M{r}),IF($M{r}<>0,$L{r}/$M{r},"NM"),"n/a")'
             # Yahoo's EV/EBITDA only when the company reports in its trading currency (otherwise Yahoo mixes currencies)
             va[f"N{r}"] = (f'=IF(ISNUMBER($F{r}),IFERROR(IF(AND(ISNUMBER(INDEX(Data!$V:$V,$F{r})),'
-                           f'INDEX(Data!$E:$E,$F{r})=INDEX(Data!$F:$F,$F{r})),INDEX(Data!$V:$V,$F{r}),{ev_calc}),' + tail)
+                           f'OR(LEFT(INDEX(Data!$AE:$AE,$F{r}),15)="Statistics page",INDEX(Data!$E:$E,$F{r})=INDEX(Data!$F:$F,$F{r}))),'
+                           f'INDEX(Data!$V:$V,$F{r}),{ev_calc}),' + tail)
             va[f"O{r}"] = yahoo_first("T", calc_pe("J"))       # trailing: Yahoo, else price / trailing EPS
             # forward P/E workflow: model (A$ price ÷ next-FY EPS in A$) -> check vs Yahoo -> simple mean if they differ
             # -> Yahoo's figure if 30%+ apart either way; whichever exists if only one does
@@ -590,7 +633,7 @@ def update_model_layout(wb):
     if "Data" in wb.sheetnames:
         da = wb["Data"]
         src = da.cell(FIRST - 1, DATA_COLS.index("exchange") + 1)
-        for k in ("n_analysts_fy0", "n_analysts_fy1", "checks"):
+        for k in ("n_analysts_fy0", "n_analysts_fy1", "checks", "y_source"):
             c = da.cell(FIRST - 1, DATA_COLS.index(k) + 1, DATA_HEADERS[k])
             c.font, c.fill = src.font.copy(), src.fill.copy()
             c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
@@ -606,6 +649,13 @@ def update_model_layout(wb):
             "statements older than 9 months, and share counts that cover only one listing (company total used). "
             "Results: Data sheet, last column, and Dashboard.")
         cv["B23"], cv["C23"] = "'NM' / 'n/a'", "NM = zero denominator. n/a = no data."
+        cv["B24"], cv["C24"] = "Freshness rules", (
+            "Never valued on old data: prices are the latest completed close on each home exchange; a price more than 7 days "
+            "old removes that holding's multiples (n/a) until a fresh one arrives; Yahoo Statistics-page figures are used only "
+            "if their market cap matches today's price x shares (and they are dated within a month), otherwise the live quote "
+            "fields are used and the reason recorded; financial statements more than 9 months old are flagged; the copper "
+            "price is flagged STALE if Google Finance fails.")
+        cv["C24"].alignment = Alignment(wrap_text=True, vertical="top")
         cv["C14"] = ("Yahoo Finance's published trailing P/E (Statistics page). If Yahoo has none: price ÷ EPS over the "
                      "last 12 months from the company's reported results.")
         cv["C15"] = ("Price ÷ analyst consensus EPS for the current financial year: the mean of the brokers' forecasts as "
@@ -616,9 +666,11 @@ def update_model_layout(wb):
                      "one is used. Analyst count on the Data sheet.")
         cv["B26"], cv["C26"] = "Currency", ("All values in A$ (latest Yahoo FX). Multiples (P/E, EV/EBITDA) are ratios, so they "
                                             "are the same in any currency; price and earnings are always matched to one currency.")
-        cv["C19"] = ("Yahoo Finance's published EV/EBITDA (Statistics page) for companies that report in the currency they "
-                     "trade in. Otherwise (Yahoo's figure mixes currencies), or if Yahoo has none: enterprise value ÷ EBITDA, "
-                     "last 12 months, all in one currency.")
+        cv["C19"] = ("Yahoo Finance's EV/EBITDA exactly as shown on the Statistics page (Valuation measures, Current). If "
+                     "Yahoo has none: enterprise value ÷ EBITDA, last 12 months, all in one currency.")
+        cv["B27"], cv["C27"] = "Yahoo figures", ("Trailing P/E, forward P/E and EV/EBITDA are read from the same table as Yahoo "
+                                                 "Finance's Statistics page (Valuation measures, Current). Source per stock: "
+                                                 "Data sheet, last column.")
         cv["C31"] = "Cells for you to fill in or select (dropdowns, what-if copper price)."
         cv["C37"] = ("Yahoo Finance via the yfinance Python library: closing prices on each stock's home exchange, trailing EPS, "
                      "consensus EPS (mean of analysts' forecasts, which Yahoo licenses from third-party estimate providers), "

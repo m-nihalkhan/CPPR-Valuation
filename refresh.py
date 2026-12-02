@@ -46,6 +46,7 @@ DATA_HEADERS = {"stmt_date": "Latest statement period end", "next_earnings": "Ne
 # Companies whose Yahoo share count covers only the listed line. Whole-company totals (all share classes):
 #   Jiangxi Copper: 2,075,247,405 Shanghai A shares + 1,387,482,000 Hong Kong H shares (company share capital, HKEX/etnet)
 TOTAL_SHARES = {"0358.HK": 3_462_729_405}
+DIAG_TICKERS = {"SFR.AX", "BOL.ST", "HBM.TO"}   # print Yahoo's raw valuation fields to the Actions log
 
 # Trailing P/E, forward P/E and EV/EBITDA: Yahoo's published figure (Statistics page) is used when it exists;
 # otherwise the model calculates it. Current P/E is always calculated (Yahoo doesn't publish it).
@@ -53,7 +54,7 @@ TOTAL_SHARES = {"0358.HK": 3_462_729_405}
 CHECK_TOL = 0.30          # Yahoo's published multiple vs the model's calculation: more than 30% apart -> flagged
 MAX_PE = 100              # P/E above this: earnings close to zero – kept but flagged
 STALE_DAYS = 7            # close older than this many days: multiples removed (n/a) and flagged – never use old prices
-STATS_MAX_AGE = 31        # Yahoo Statistics-page figures dated more than a month back are not used
+STATS_MAX_AGE = 3         # Yahoo valuation-measure figures older than 3 days are not used (live quote fields instead)
 OLD_STMT_DAYS = 270       # latest financial statements older than ~9 months: flagged
 
 # Fallback local closing hour if Yahoo doesn't say whether the market is still open
@@ -245,9 +246,15 @@ def yahoo_statistics(t, q_pe, q_fpe, q_ev_ebitda, price=None, share_counts=()):
         print(f"  Statistics page for {t.ticker} looks out of date ({stale}) – using quote fields")
         return {"y_pe": q_pe, "y_fpe": q_fpe, "y_ev_ebitda": q_ev_ebitda,
                 "y_source": f"Quote API (Statistics page out of date: {stale})"}
-    return {"y_pe": s_pe if got else q_pe, "y_fpe": s_fpe if got else q_fpe,
-            "y_ev_ebitda": s_ev if got else q_ev_ebitda,
-            "y_source": (f"Statistics page (as of {as_of})" if as_of else "Statistics page") if got else "Quote API"}
+    # field by field: the valuation-measures figure where it exists, otherwise Yahoo's live quote figure
+    used = [n for n, v in (("trailing P/E", s_pe), ("forward P/E", s_fpe), ("EV/EBITDA", s_ev)) if v is not None]
+    src = "Quote API"
+    if s_ev is not None:        # starts with "Statistics page" only when EV/EBITDA came from it (Excel relies on this)
+        src = f"Statistics page ({as_of or 'undated'}) for " + ", ".join(used)
+    elif used:
+        src = f"Quote API; Statistics page ({as_of or 'undated'}) for " + ", ".join(used)
+    return {"y_pe": s_pe if s_pe is not None else q_pe, "y_fpe": s_fpe if s_fpe is not None else q_fpe,
+            "y_ev_ebitda": s_ev if s_ev is not None else q_ev_ebitda, "y_source": src}
 
 
 def fetch(ticker):
@@ -292,6 +299,11 @@ def fetch(ticker):
         shares = max(s_all)
 
     y_pe, y_fpe = num(info.get("trailingPE")), num(info.get("forwardPE"))
+    if ticker in DIAG_TICKERS:     # which Yahoo field matches the website? (printed in the GitHub Actions log)
+        print(f"  DIAG {ticker}: " + ", ".join(f"{k}={info.get(k)}" for k in (
+            "currentPrice", "regularMarketPrice", "trailingPE", "forwardPE", "trailingEps", "epsTrailingTwelveMonths",
+            "forwardEps", "epsForward", "epsCurrentYear", "priceEpsCurrentYear", "enterpriseToEbitda",
+            "marketCap", "enterpriseValue", "financialCurrency", "currency")))
     eps_ttm = eps_to_trading(num(info.get("trailingEps")), fx_ft, price, y_pe)
 
     eps_fy0 = eps_fy1 = n_fy0 = n_fy1 = None
@@ -492,6 +504,9 @@ def validate(rec, now):
                 notes.append(f"Forward P/E: model {ours:.1f}x vs Yahoo {theirs:.1f}x – 30%+ apart, so Yahoo's figure is used")
             else:
                 notes.append(f"{label}: Yahoo publishes {theirs:.1f}x (used); the model's own calculation gives {ours:.1f}x")
+    ev_used = num(rec.get("y_ev_ebitda")) if num(rec.get("y_ev_ebitda")) is not None else (ev / ebitda if ev and ebitda else None)
+    if ev_used and ev_used > 100:
+        notes.append(f"EV/EBITDA {ev_used:,.0f}x – EBITDA close to zero")
     # soft checks (kept, flagged)
     for key, nk, label in (("eps_fy0", "n_analysts_fy0", "Current-year"), ("eps_fy1", "n_analysts_fy1", "Next-year")):
         n = rec.get(nk)

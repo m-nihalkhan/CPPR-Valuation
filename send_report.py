@@ -262,8 +262,8 @@ def sources_block(data, s, hs):
         f'<b>Share prices:</b> {yahoo} &ndash; the latest official close on each stock&rsquo;s home exchange '
         f'(date shown under each price). Refreshed {escape(str(data.get("updated")))}.',
         f'<b>Forward P/E:</b> (1) calculated by the model: A$ price &divide; analyst consensus EPS for next financial year in A$; '
-        f'(2) checked against the forward P/E on Yahoo Finance&rsquo;s Statistics page; (3) if they differ, the simple mean of the two is used; '
-        f'(4) if they are 30% or more apart either way, Yahoo&rsquo;s figure is used (&dagger;). If only one exists, that one is used.',
+        f'(2) checked against the forward P/E on Yahoo Finance&rsquo;s Statistics page; (3) the simple mean of the two is always used, however far apart (Yahoo&rsquo;s figure is itself averaged over 3 requests, '
+        f'as Yahoo can return different figures from one request to the next). If only one exists, that one is used.',
         f'<b>Trailing P/E and EV/EBITDA:</b> the figures Yahoo Finance publishes on each stock&rsquo;s '
         f'Statistics page (Valuation measures, Current column), used whenever available. '
         f'Where Yahoo has no figure (marked *), the model calculates it: '
@@ -280,8 +280,8 @@ def sources_block(data, s, hs):
         'calculation and flagged if more than 30% apart. Single-analyst consensus, P/E above 100x, big forecast earnings '
         'swings, stale prices and old statements are also flagged.',
         '<b>Freshness:</b> prices are the latest completed close on each home exchange; a price more than 7 days old removes '
-        'that holding&rsquo;s multiples until a fresh one arrives; Yahoo&rsquo;s Statistics-page figures are used whenever their '
-        'market cap matches today&rsquo;s price (within 5%), otherwise Yahoo&rsquo;s live quote-page figures are used.',
+        'that holding&rsquo;s multiples until a fresh one arrives; Yahoo&rsquo;s Statistics-page figures are only used if they '
+        'match today&rsquo;s price (market cap check), otherwise Yahoo&rsquo;s live quote figures are used.',
         '<b>Fund multiples:</b> weight-based harmonic average of the positive multiples (the small figure includes loss-makers).',
     ]
     if s.get("copper_price") is not None:
@@ -420,7 +420,7 @@ def build_html(data):
         out.append(section(f"All {len(hs)} holdings",
                            "Ranked by weight &middot; all values in A$ (multiples are ratios, so the same in any currency) "
                            "&middot; red &ndash; = loss-making (excluded from fund averages) &middot; Fwd P/E = average of the model "
-                           "and Yahoo Finance; &dagger; = Yahoo&rsquo;s figure (the two were 30%+ apart); * = model only (no Yahoo "
+                           "and Yahoo Finance; * = model only (no Yahoo "
                            "figure) &middot; Trail P/E and EV/EBITDA as on Yahoo&rsquo;s Statistics page, * = calculated by the model "
                            "&middot; Curr P/E calculated &middot; Cu &beta; = 3-year weekly copper beta &middot; n/a = no data"))
         out.append(holdings_table(hs))

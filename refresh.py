@@ -54,7 +54,7 @@ DIAG_TICKERS = {"SFR.AX", "BOL.ST", "HBM.TO", "5711.T"}   # print Yahoo's raw va
 CHECK_TOL = 0.30          # Yahoo's published multiple vs the model's calculation: more than 30% apart -> flagged
 MAX_PE = 100              # P/E above this: earnings close to zero – kept but flagged
 STALE_DAYS = 7            # close older than this many days: multiples removed (n/a) and flagged – never use old prices
-STATS_MCAP_TOL = 0.05     # Statistics-page figures are used if their market cap is within 5% of today's price x shares
+STATS_MAX_AGE = 3         # Yahoo valuation-measure figures older than 3 days are not used (live quote fields instead)
 ONE_OFF_TOL = 0.25       # one-off items, or trailing EPS x shares vs reported profit, more than 25% apart -> flagged
 OLD_STMT_DAYS = 270       # latest financial statements older than ~9 months: flagged
 
@@ -234,15 +234,16 @@ def yahoo_statistics(t, q_pe, q_fpe, q_ev_ebitda, price=None, share_counts=()):
     s_pe, s_fpe, s_ev, s_mcap = (num(cur.get(k)) if len(cur) else None
                                  for k in ("Trailing P/E", "Forward P/E", "Enterprise Value/EBITDA", "Market Cap"))
     got = any(v is not None for v in (s_pe, s_fpe, s_ev))
-    print(f"  STATS {t.ticker}: trailing P/E {s_pe}, forward P/E {s_fpe}, EV/EBITDA {s_ev}, market cap {s_mcap}")
-    # Freshness test: the Statistics page's Current column must be priced at today's close – its market cap has to
-    # match today's price x shares within 5%. (The dated column next to it is only Yahoo's last snapshot, so its
-    # date is not used.) If it doesn't match, Yahoo's live quote-page figures are used instead.
+    print(f"  STATS {t.ticker} (as of {as_of}): trailing P/E {s_pe}, forward P/E {s_fpe}, EV/EBITDA {s_ev}, market cap {s_mcap}")
+    # Freshness test: the Statistics-page market cap must match today's price x shares (within 15%).
+    # If it doesn't, the page's figures are based on an old price – don't use them.
     stale = None
     if got and s_mcap and price:
         live = [price * n * k for n in share_counts if n for k in (1, 100, 0.01)]   # pence/pounds quoting
-        if live and min(abs(s_mcap / m - 1) for m in live) > STATS_MCAP_TOL:
+        if live and min(abs(s_mcap / m - 1) for m in live) > 0.15:
             stale = f"its market cap {s_mcap / 1e9:,.2f}bn doesn't match today's price x shares"
+    if got and as_of and (dt.date.today() - as_of).days > STATS_MAX_AGE:
+        stale = f"dated {as_of}"
     if stale:
         print(f"  Statistics page for {t.ticker} looks out of date ({stale}) – using quote fields")
         return {"y_pe": q_pe, "y_fpe": q_fpe, "y_ev_ebitda": q_ev_ebitda,
@@ -251,9 +252,9 @@ def yahoo_statistics(t, q_pe, q_fpe, q_ev_ebitda, price=None, share_counts=()):
     used = [n for n, v in (("trailing P/E", s_pe), ("forward P/E", s_fpe), ("EV/EBITDA", s_ev)) if v is not None]
     src = "Quote API"
     if s_ev is not None:        # starts with "Statistics page" only when EV/EBITDA came from it (Excel relies on this)
-        src = "Statistics page (Current) for " + ", ".join(used)
+        src = f"Statistics page ({as_of or 'undated'}) for " + ", ".join(used)
     elif used:
-        src = "Quote API; Statistics page (Current) for " + ", ".join(used)
+        src = f"Quote API; Statistics page ({as_of or 'undated'}) for " + ", ".join(used)
     return {"y_pe": s_pe if s_pe is not None else q_pe, "y_fpe": s_fpe if s_fpe is not None else q_fpe,
             "y_ev_ebitda": s_ev if s_ev is not None else q_ev_ebitda, "y_source": src}
 
@@ -300,6 +301,21 @@ def fetch(ticker):
         shares = max(s_all)
 
     y_pe, y_fpe = num(info.get("trailingPE")), num(info.get("forwardPE"))
+    # Yahoo can return a different forward P/E from one request to the next (e.g. Boliden 16.4x / 9.2x),
+    # so ask again and average the readings.
+    reads = [y_fpe]
+    for _ in range(FWD_READS - 1):
+        try:
+            reads.append(num((yf.Ticker(ticker).info or {}).get("forwardPE")))
+        except Exception:
+            pass
+    reads = [v for v in reads if v is not None]
+    fpe_note = None
+    if reads:
+        y_fpe = sum(reads) / len(reads)
+        if max(reads) - min(reads) > 0.05 * max(abs(v) for v in reads):
+            fpe_note = ("Yahoo returned different forward P/Es on repeat requests ("
+                        + ", ".join(f"{v:.1f}x" for v in reads) + ") – averaged")
     if ticker in DIAG_TICKERS:     # which Yahoo field matches the website? (printed in the GitHub Actions log)
         print(f"  DIAG {ticker}: " + ", ".join(f"{k}={info.get(k)}" for k in (
             "currentPrice", "regularMarketPrice", "trailingPE", "forwardPE", "trailingEps", "epsTrailingTwelveMonths",
@@ -353,7 +369,7 @@ def fetch(ticker):
         "exchange": info.get("fullExchangeName") or info.get("exchange"),
         "weekly": copper.weekly_closes(hist),
         "n_analysts_fy0": int(n_fy0) if n_fy0 else None, "n_analysts_fy1": int(n_fy1) if n_fy1 else None,
-        "_notes": [share_note] if share_note else [],
+        "_notes": [n for n in (share_note, fpe_note) if n],
         "_earn": earn,
     }
 
@@ -392,18 +408,17 @@ def fetch_copper(prev):
 
 
 # --------------------------------------------------------------------------- metrics (mirror of the Valuation sheet formulas)
-FWD_TOL = 0.30   # forward P/E: model vs Yahoo this far apart (either way) -> Yahoo's figure is used
+FWD_TOL = 0.30   # forward P/E: model vs Yahoo this far apart (either way) -> flagged (still averaged)
+FWD_READS = 3    # Yahoo's forward P/E is requested this many times and the readings averaged
 
 
 def forward_pe(model, yahoo):
     """Forward P/E workflow: 1) calculate in the model (A$ price ÷ next-year consensus EPS in A$),
     2) check against Yahoo's published forward P/E, 3) if they differ, use the simple mean of the two,
-    4) if they are 30% or more apart (either way), use Yahoo's figure. Returns (value, source)."""
+    always – however far apart they are. If only one exists, use it. Returns (value, source)."""
     m = model if isinstance(model, (int, float)) else None
     y = yahoo if isinstance(yahoo, (int, float)) else None
     if m is not None and y is not None:
-        if y != 0 and abs(m - y) >= FWD_TOL * abs(y):
-            return y, "Yahoo (30%+ apart)"
         return (m + y) / 2, "Average"
     if y is not None:
         return y, "Yahoo"
@@ -510,7 +525,7 @@ def validate(rec, now):
             continue                       # Yahoo's figure mixes currencies here and isn't used
         if ours and theirs and ours > 0 and theirs > 0 and abs(ours / theirs - 1) > CHECK_TOL:
             if label == "Forward P/E":
-                notes.append(f"Forward P/E: model {ours:.1f}x vs Yahoo {theirs:.1f}x – 30%+ apart, so Yahoo's figure is used")
+                notes.append(f"Forward P/E: model {ours:.1f}x vs Yahoo {theirs:.1f}x – 30%+ apart (averaged)")
             else:
                 notes.append(f"{label}: Yahoo publishes {theirs:.1f}x (used); the model's own calculation gives {ours:.1f}x")
     ev_used = num(rec.get("y_ev_ebitda")) if num(rec.get("y_ev_ebitda")) is not None else (ev / ebitda if ev and ebitda else None)
@@ -606,19 +621,19 @@ def update_model_layout(wb):
                            f'INDEX(Data!$V:$V,$F{r}),{ev_calc}),' + tail)
             va[f"O{r}"] = yahoo_first("T", calc_pe("J"))       # trailing: Yahoo, else price / trailing EPS
             # forward P/E workflow: model (A$ price ÷ next-FY EPS in A$) -> check vs Yahoo -> simple mean if they differ
-            # -> Yahoo's figure if 30%+ apart either way; whichever exists if only one does
+            # (always, however far apart); whichever exists if only one does
             m = (f'IF(ISNUMBER(INDEX(Data!$L:$L,$F{r})),IF(INDEX(Data!$L:$L,$F{r})*$AI{r}<>0,'
                  f'$G{r}/(INDEX(Data!$L:$L,$F{r})*$AI{r}),"NM"),"n/a")')
             y = f'INDEX(Data!$U:$U,$F{r})'
             va[f"Q{r}"] = (f'=IF(ISNUMBER($F{r}),IFERROR(IF(AND(ISNUMBER({y}),ISNUMBER({m})),'
-                           f'IF(ABS({m}-{y})>=0.3*ABS({y}),{y},({m}+{y})/2),IF(ISNUMBER({y}),{y},{m})),' + tail)
+                           f'({m}+{y})/2,IF(ISNUMBER({y}),{y},{m})),' + tail)
             for col in ("N", "O", "P", "Q"):
                 va[f"{col}{r}"].number_format = NEG_MULT
         va["B2"] = ("All formulas. Values in Australian dollars (latest Yahoo FX); m = millions. Negative multiple = "
                     "loss-making: shown as a red dash and excluded from ETF averages (reinstated automatically once positive). "
                     "All values in A$; multiples are ratios, so they are the same in any currency (price and earnings always matched). "
-                    "Forward P/E: calculated here, checked against Yahoo's published figure – simple mean of the two, or Yahoo's "
-                    "figure if they are 30%+ apart. Trailing P/E and EV/EBITDA: Yahoo's published figure where available, otherwise "
+                    "Forward P/E: calculated here, checked against Yahoo's published figure – always the simple mean of the two "
+                    "(whichever exists if only one does). Trailing P/E and EV/EBITDA: Yahoo's published figure where available, otherwise "
                     "calculated here; current P/E is always calculated. NM = zero denominator; n/a = no data.")
     if "Holdings" in wb.sheetnames:
         clear_hide(wb["Holdings"], ("H", "I"), 4, 154)
@@ -691,8 +706,8 @@ def update_model_layout(wb):
         cv["B24"], cv["C24"] = "Freshness rules", (
             "Never valued on old data: prices are the latest completed close on each home exchange; a price more than 7 days "
             "old removes that holding's multiples (n/a) until a fresh one arrives; Yahoo Statistics-page figures are used only "
-            "if their market cap matches today's price x shares (within 5%), otherwise Yahoo's live quote-page "
-            "figures are used and the reason recorded; financial statements more than 9 months old are flagged; the copper "
+            "if their market cap matches today's price x shares (and they are dated within a month), otherwise the live quote "
+            "fields are used and the reason recorded; financial statements more than 9 months old are flagged; the copper "
             "price is flagged STALE if Google Finance fails.")
         cv["C24"].alignment = Alignment(wrap_text=True, vertical="top")
         cv["C14"] = ("Yahoo Finance's published trailing P/E (Statistics page). If Yahoo has none: price ÷ EPS over the "
@@ -701,8 +716,8 @@ def update_model_layout(wb):
                      "published by Yahoo Finance (estimate '0y'); analyst count on the Data sheet.")
         cv["C16"] = ("1) Calculated in the model: A$ price ÷ analyst consensus EPS for next financial year in A$ (Yahoo estimate "
                      "'+1y'). 2) Checked against Yahoo Finance's published forward P/E. 3) If they differ, the simple mean of the "
-                     "two is used. 4) If they are 30% or more apart (either way), Yahoo's figure is used. If only one exists, that "
-                     "one is used. Analyst count on the Data sheet.")
+                     "two is always used, however far apart (Yahoo's figure is itself the average of 3 requests, as Yahoo can return "
+                     "different figures from one request to the next). If only one exists, that one is used. Analyst count on the Data sheet.")
         cv["B26"], cv["C26"] = "Currency", ("All values in A$ (latest Yahoo FX). Multiples (P/E, EV/EBITDA) are ratios, so they "
                                             "are the same in any currency; price and earnings are always matched to one currency.")
         cv["C19"] = ("Yahoo Finance's EV/EBITDA exactly as shown on the Statistics page (Valuation measures, Current). If "

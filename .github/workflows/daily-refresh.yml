@@ -2,9 +2,19 @@ name: Daily valuation refresh
 
 on:
   schedule:
-    # 21:20 UTC Mon–Fri = Tue–Sat 8:20am Sydney in summer (AEDT) / 7:20am in winter (AEST).
-    # Always after the US/Canadian close, so every holding has a completed close on its home exchange.
-    - cron: "20 21 * * 0-4"
+    # Starts as soon as the NYSE closes (4:00pm New York time), with a 10-minute buffer for closing prices.
+    # NYSE close = 20:00 UTC in US summer (EDT), 21:00 UTC in US winter (EST) – both are listed, and the
+    # "Check NYSE has closed" step below skips any run that fires before the close.
+    # These GitHub times are back-ups for the cron-job.org trigger (GitHub often starts them late); once one run has
+    # finished, the others that day skip themselves, so only one email is sent.
+    # Days 0-4 (Sun–Thu UTC) = emails Mon–Fri mornings in Sydney (Monday's uses Friday's close).
+    - cron: "10 20 * * 0-4"
+    - cron: "10 21 * * 0-4"
+    - cron: "40 21 * * 0-4"
+    - cron: "10 22 * * 0-4"
+    - cron: "10 23 * * 0-4"
+  repository_dispatch:      # the on-time trigger: cron-job.org calls this at 4:10pm New York time
+    types: [nyse-close]
   workflow_dispatch:        # "Run workflow" button
     inputs:
       send_email:
@@ -15,34 +25,77 @@ on:
 permissions:
   contents: write
 
+concurrency:                # never run two refreshes at once
+  group: daily-refresh
+  cancel-in-progress: false
+
 jobs:
   refresh:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 30
+
+      - name: Check NYSE has closed and today's report hasn't been sent
+        id: gate
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          python3 - <<'EOF'
+          import os, subprocess
+          from datetime import datetime, time
+          from zoneinfo import ZoneInfo
+          ny = datetime.now(ZoneInfo("America/New_York"))
+          syd = datetime.now(ZoneInfo("Australia/Sydney")).strftime("%Y-%m-%d")
+          go = "true"
+          if os.environ["EVENT"] in ("schedule", "repository_dispatch"):
+              log = subprocess.run(["git", "log", "-30", "--format=%s"], capture_output=True, text=True).stdout
+              if ny.time() < time(16, 5):
+                  print(f"New York time is {ny:%H:%M} – NYSE hasn't closed yet, skipping this run.")
+                  go = "false"
+              elif f"Scheduled refresh {syd}" in log:
+                  print(f"Today's report ({syd} Sydney) has already been sent by an earlier run – skipping.")
+                  go = "false"
+              else:
+                  print(f"New York time is {ny:%H:%M} – NYSE has closed, running the refresh for {syd} Sydney.")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"go={go}\nsyd={syd}\n")
+          EOF
+
       - uses: actions/setup-python@v5
+        if: steps.gate.outputs.go == 'true'
         with:
           python-version: "3.12"
-      - run: pip install -r requirements.txt
+      - if: steps.gate.outputs.go == 'true'
+        run: pip install -r requirements.txt
       - name: Refresh model
+        if: steps.gate.outputs.go == 'true'
         env:
           WHATIF_COPPER_PRICE: ${{ vars.WHATIF_COPPER_PRICE }}   # optional: your what-if copper price (US$/lb)
         run: python refresh.py
       - name: Commit updated model and JSON
+        if: steps.gate.outputs.go == 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
           git add CPPR_Valuation_Model.xlsx data/valuation.json
-          git diff --staged --quiet || git commit -m "Daily refresh $(date -u +%F)"
+          if [ "${{ github.event_name }}" != "workflow_dispatch" ]; then
+            # always commit on a scheduled run (even if nothing changed) – it marks today as done
+            git commit --allow-empty -m "Scheduled refresh ${{ steps.gate.outputs.syd }}"
+          else
+            git diff --staged --quiet || git commit -m "Manual refresh $(TZ=Australia/Sydney date +%F)"
+          fi
+          git pull --rebase -X theirs || true
           git push
-      # Sends at 8:00 Sydney, or straight after the refresh if that's later (summer)
+      # Sends straight after the refresh
       - name: Send email
-        if: github.event_name == 'schedule' || inputs.send_email
+        if: steps.gate.outputs.go == 'true' && (github.event_name != 'workflow_dispatch' || inputs.send_email)
         env:
           SMTP_USER: ${{ secrets.SMTP_USER }}
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           REPORT_TO: ${{ secrets.REPORT_TO }}
           DASHBOARD_URL: ${{ vars.DASHBOARD_URL }}
-          SEND_NOW: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}
+          SEND_NOW: "1"
         run: python send_report.py

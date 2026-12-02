@@ -280,8 +280,8 @@ def sources_block(data, s, hs):
         'calculation and flagged if more than 30% apart. Single-analyst consensus, P/E above 100x, big forecast earnings '
         'swings, stale prices and old statements are also flagged.',
         '<b>Freshness:</b> prices are the latest completed close on each home exchange; a price more than 7 days old removes '
-        'that holding&rsquo;s multiples until a fresh one arrives; Yahoo&rsquo;s Statistics-page figures are only used if they '
-        'match today&rsquo;s price (market cap check), otherwise Yahoo&rsquo;s live quote figures are used.',
+        'that holding&rsquo;s multiples until a fresh one arrives; Yahoo&rsquo;s Statistics-page figures are used whenever their '
+        'market cap matches today&rsquo;s price (within 5%), otherwise Yahoo&rsquo;s live quote-page figures are used.',
         '<b>Fund multiples:</b> weight-based harmonic average of the positive multiples (the small figure includes loss-makers).',
     ]
     if s.get("copper_price") is not None:

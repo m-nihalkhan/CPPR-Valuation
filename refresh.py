@@ -46,7 +46,7 @@ DATA_HEADERS = {"stmt_date": "Latest statement period end", "next_earnings": "Ne
 # Companies whose Yahoo share count covers only the listed line. Whole-company totals (all share classes):
 #   Jiangxi Copper: 2,075,247,405 Shanghai A shares + 1,387,482,000 Hong Kong H shares (company share capital, HKEX/etnet)
 TOTAL_SHARES = {"0358.HK": 3_462_729_405}
-DIAG_TICKERS = {"SFR.AX", "BOL.ST", "HBM.TO"}   # print Yahoo's raw valuation fields to the Actions log
+DIAG_TICKERS = {"SFR.AX", "BOL.ST", "HBM.TO", "5711.T"}   # print Yahoo's raw valuation fields to the Actions log
 
 # Trailing P/E, forward P/E and EV/EBITDA: Yahoo's published figure (Statistics page) is used when it exists;
 # otherwise the model calculates it. Current P/E is always calculated (Yahoo doesn't publish it).
@@ -54,7 +54,8 @@ DIAG_TICKERS = {"SFR.AX", "BOL.ST", "HBM.TO"}   # print Yahoo's raw valuation fi
 CHECK_TOL = 0.30          # Yahoo's published multiple vs the model's calculation: more than 30% apart -> flagged
 MAX_PE = 100              # P/E above this: earnings close to zero – kept but flagged
 STALE_DAYS = 7            # close older than this many days: multiples removed (n/a) and flagged – never use old prices
-STATS_MAX_AGE = 3         # Yahoo valuation-measure figures older than 3 days are not used (live quote fields instead)
+STATS_MCAP_TOL = 0.05     # Statistics-page figures are used if their market cap is within 5% of today's price x shares
+ONE_OFF_TOL = 0.25       # one-off items, or trailing EPS x shares vs reported profit, more than 25% apart -> flagged
 OLD_STMT_DAYS = 270       # latest financial statements older than ~9 months: flagged
 
 # Fallback local closing hour if Yahoo doesn't say whether the market is still open
@@ -233,15 +234,15 @@ def yahoo_statistics(t, q_pe, q_fpe, q_ev_ebitda, price=None, share_counts=()):
     s_pe, s_fpe, s_ev, s_mcap = (num(cur.get(k)) if len(cur) else None
                                  for k in ("Trailing P/E", "Forward P/E", "Enterprise Value/EBITDA", "Market Cap"))
     got = any(v is not None for v in (s_pe, s_fpe, s_ev))
-    # Freshness test: the Statistics-page market cap must match today's price x shares (within 15%).
-    # If it doesn't, the page's figures are based on an old price – don't use them.
+    print(f"  STATS {t.ticker}: trailing P/E {s_pe}, forward P/E {s_fpe}, EV/EBITDA {s_ev}, market cap {s_mcap}")
+    # Freshness test: the Statistics page's Current column must be priced at today's close – its market cap has to
+    # match today's price x shares within 5%. (The dated column next to it is only Yahoo's last snapshot, so its
+    # date is not used.) If it doesn't match, Yahoo's live quote-page figures are used instead.
     stale = None
     if got and s_mcap and price:
         live = [price * n * k for n in share_counts if n for k in (1, 100, 0.01)]   # pence/pounds quoting
-        if live and min(abs(s_mcap / m - 1) for m in live) > 0.15:
+        if live and min(abs(s_mcap / m - 1) for m in live) > STATS_MCAP_TOL:
             stale = f"its market cap {s_mcap / 1e9:,.2f}bn doesn't match today's price x shares"
-    if got and as_of and (dt.date.today() - as_of).days > STATS_MAX_AGE:
-        stale = f"dated {as_of}"
     if stale:
         print(f"  Statistics page for {t.ticker} looks out of date ({stale}) – using quote fields")
         return {"y_pe": q_pe, "y_fpe": q_fpe, "y_ev_ebitda": q_ev_ebitda,
@@ -250,9 +251,9 @@ def yahoo_statistics(t, q_pe, q_fpe, q_ev_ebitda, price=None, share_counts=()):
     used = [n for n, v in (("trailing P/E", s_pe), ("forward P/E", s_fpe), ("EV/EBITDA", s_ev)) if v is not None]
     src = "Quote API"
     if s_ev is not None:        # starts with "Statistics page" only when EV/EBITDA came from it (Excel relies on this)
-        src = f"Statistics page ({as_of or 'undated'}) for " + ", ".join(used)
+        src = "Statistics page (Current) for " + ", ".join(used)
     elif used:
-        src = f"Quote API; Statistics page ({as_of or 'undated'}) for " + ", ".join(used)
+        src = "Quote API; Statistics page (Current) for " + ", ".join(used)
     return {"y_pe": s_pe if s_pe is not None else q_pe, "y_fpe": s_fpe if s_fpe is not None else q_fpe,
             "y_ev_ebitda": s_ev if s_ev is not None else q_ev_ebitda, "y_source": src}
 
@@ -327,6 +328,12 @@ def fetch(ticker):
     ebitda = ttm(q_is, a_is, "EBITDA", "Normalized EBITDA")
     if ebitda is None:
         ebitda = num(info.get("ebitda"))
+    # Independent earnings cross-check (financial currency, last 12 months): reported profit vs Yahoo's
+    # "normalized income" (profit excluding one-off/unusual items). Yahoo's trailing P/E and the model both
+    # use the same trailing EPS, so they can agree and both be distorted by a one-off gain or a bad EPS figure.
+    earn = {"ni": ttm(q_is, a_is, "Net Income Common Stockholders", "Net Income"),
+            "norm": ttm(q_is, a_is, "Normalized Income"),
+            "eps_raw": num(info.get("trailingEps"))}
 
     return {
         "price": price, "ccy": ccy, "fin_ccy": fin_ccy, "fx_fin_trade": fx_ft, "fx_trade_aud": fx_aud,
@@ -347,6 +354,7 @@ def fetch(ticker):
         "weekly": copper.weekly_closes(hist),
         "n_analysts_fy0": int(n_fy0) if n_fy0 else None, "n_analysts_fy1": int(n_fy1) if n_fy1 else None,
         "_notes": [share_note] if share_note else [],
+        "_earn": earn,
     }
 
 
@@ -477,6 +485,7 @@ def validate(rec, now):
     Yahoo's published multiple vs the model's own calculation, single-analyst consensus, extreme P/Es,
     big forecast swings, stale prices and old statements."""
     notes = [n for n in (rec.pop("_notes", None) or []) if n]
+    earn = rec.pop("_earn", None) or {}
     p = rec.get("price")
     if not isinstance(p, (int, float)) or p <= 0:
         rec["checks"] = "; ".join(notes) or None
@@ -507,6 +516,21 @@ def validate(rec, now):
     ev_used = num(rec.get("y_ev_ebitda")) if num(rec.get("y_ev_ebitda")) is not None else (ev / ebitda if ev and ebitda else None)
     if ev_used and ev_used > 100:
         notes.append(f"EV/EBITDA {ev_used:,.0f}x – EBITDA close to zero")
+    # one-off items / EPS that doesn't match reported profit (trailing P/E may be distorted)
+    pe_used = num(rec.get("y_pe")) if num(rec.get("y_pe")) is not None else pe(rec.get("eps_ttm"))
+    ni, norm = num(earn.get("ni")), num(earn.get("norm"))
+    if pe_used and pe_used > 0 and ni and ni > 0 and norm is not None and abs(ni - norm) > ONE_OFF_TOL * ni:
+        kind = "gains" if ni > norm else "charges"
+        tail = (f"trailing P/E on underlying earnings ≈ {pe_used * ni / norm:.1f}x vs {pe_used:.1f}x shown" if norm > 0
+                else "underlying earnings are a loss")
+        notes.append(f"Last-12-month profit includes one-off {kind} (reported {ni / 1e6:,.0f}m vs underlying "
+                     f"{norm / 1e6:,.0f}m, {rec.get('fin_ccy')}) – {tail}")
+    eps_t = num(rec.get("eps_ttm"))
+    if eps_t and eps_t > 0 and ni and ni > 0 and sh:
+        implied = eps_t / f * sh                       # trailing EPS x shares, in the financial currency
+        if abs(implied / ni - 1) > ONE_OFF_TOL and min(abs(implied * k / ni - 1) for k in (1, 100, 0.01)) > ONE_OFF_TOL:
+            notes.append(f"Trailing EPS doesn't match reported profit (EPS x shares ≈ {implied / 1e6:,.0f}m vs "
+                         f"profit {ni / 1e6:,.0f}m, {rec.get('fin_ccy')}) – trailing P/E may be wrong; check latest results")
     # soft checks (kept, flagged)
     for key, nk, label in (("eps_fy0", "n_analysts_fy0", "Current-year"), ("eps_fy1", "n_analysts_fy1", "Next-year")):
         n = rec.get(nk)
@@ -667,8 +691,8 @@ def update_model_layout(wb):
         cv["B24"], cv["C24"] = "Freshness rules", (
             "Never valued on old data: prices are the latest completed close on each home exchange; a price more than 7 days "
             "old removes that holding's multiples (n/a) until a fresh one arrives; Yahoo Statistics-page figures are used only "
-            "if their market cap matches today's price x shares (and they are dated within a month), otherwise the live quote "
-            "fields are used and the reason recorded; financial statements more than 9 months old are flagged; the copper "
+            "if their market cap matches today's price x shares (within 5%), otherwise Yahoo's live quote-page "
+            "figures are used and the reason recorded; financial statements more than 9 months old are flagged; the copper "
             "price is flagged STALE if Google Finance fails.")
         cv["C24"].alignment = Alignment(wrap_text=True, vertical="top")
         cv["C14"] = ("Yahoo Finance's published trailing P/E (Statistics page). If Yahoo has none: price ÷ EPS over the "

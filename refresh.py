@@ -19,6 +19,7 @@ import time
 from zoneinfo import ZoneInfo
 
 import openpyxl
+import pandas as pd
 import yfinance as yf
 
 import copper
@@ -396,11 +397,19 @@ def fetch_copper(prev):
                "label": (str(prev.get("label") or "").replace(" – STALE", "") + " – STALE") if ok else "unavailable",
                "note": (f"STALE – {field}; using the last good value: {str(prev.get('label') or '').replace(' – STALE', '')}"
                         if ok else f"Unavailable – {field}")}
-    out["weekly"], out["beta_source"] = copper.lme_weekly()
-    print(f"Copper beta history: {out['beta_source']}")
-    if out["weekly"] is not None:
+    lme, lme_src = copper.lme_weekly()
+    print(f"Copper beta history: {lme_src}")
+    # Use LME only if it covers (almost) the whole 3-year window; otherwise betas would be missing or based on
+    # a few months – fall back to COMEX for this run and say so.
+    start = pd.Timestamp(dt.date.today()) - pd.Timedelta(weeks=copper.WEEKS + 1)
+    n_lme = int((lme.index >= start).sum()) if lme is not None else 0
+    if n_lme >= copper.WEEKS - 4:
+        out["weekly"], out["beta_source"] = lme, lme_src
         return out
-    out["beta_source"] = "COMEX copper futures (Yahoo HG=F) – LME copper unavailable this run"
+    out["weekly"] = None
+    out["beta_source"] = (f"COMEX copper futures (Yahoo HG=F) – LME history incomplete ({n_lme} of {copper.WEEKS + 1} weeks: "
+                          f"{lme_src}). Upload Weekly_Copper_prices.xlsx (Bloomberg LMCADY export) to the repo to use LME")
+    print("Copper beta history: " + out["beta_source"])
     for attempt in range(RETRIES):
         try:
             hist = yf.Ticker(copper.COMEX_TICKER).history(period=copper.HIST_PERIOD, interval="1d", auto_adjust=False)

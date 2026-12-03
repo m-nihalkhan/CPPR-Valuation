@@ -290,8 +290,8 @@ def sources_block(data, s, hs):
             f'<a href="https://www.google.com/finance/quote/HGW00:COMEX" {a}>Google Finance (COMEX: HGW00)</a>'
             f' &mdash; {escape(str(s.get("copper_price_source") or ""))}.')
         items.append('<b>Copper beta:</b> ordinary least squares regression of each holding&rsquo;s weekly return '
-                     '(own currency, dividend-adjusted) on the weekly return of COMEX copper futures (Yahoo HG=F) over the last '
-                     '3 years (156 weeks, Friday to Friday). Horizon: the estimated share-price move in the same week as the '
+                     '(own currency, dividend-adjusted) on the weekly return of LME copper over the last '
+                     f'3 years (156 weeks, Friday to Friday; {escape(str(s.get("copper_beta_source") or "Bloomberg LMCADY"))}). Horizon: the estimated share-price move in the same week as the '
                      'copper move. Valuations use this morning&rsquo;s earnings, debt and FX (refreshed every day from the latest financial statements, analyst forecasts and FX rates on Yahoo Finance); a copper scenario changes only the share price.')
     src = holdings_source()
     items.append(f'<b>Holdings and weights:</b> {escape(src)}' if src else

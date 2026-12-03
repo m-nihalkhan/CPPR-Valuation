@@ -376,7 +376,8 @@ def fetch(ticker):
 
 def fetch_copper(prev):
     """Copper price from Google Finance (COMEX: HGW00): the settlement / previous-close figure for the
-    same trading day as the stock closes (the latest settled day), with that date. The 3-year weekly history for the betas still comes from Yahoo (HG=F, same contract).
+    same trading day as the stock closes (the latest settled day), with that date. The 3-year weekly history for the betas is LME copper
+    (Bloomberg LMCADY file in the repo, extended with Westmetall LME cash settlement); Yahoo HG=F (COMEX) only if LME is unavailable.
     If Google fails, the last good Google price (and its date) is reused and flagged as stale.
     Returns dict: price, day (ISO), label (for Excel), field, note (for email), weekly."""
     fields, reason = copper.google_copper_fields()
@@ -395,10 +396,14 @@ def fetch_copper(prev):
                "label": (str(prev.get("label") or "").replace(" – STALE", "") + " – STALE") if ok else "unavailable",
                "note": (f"STALE – {field}; using the last good value: {str(prev.get('label') or '').replace(' – STALE', '')}"
                         if ok else f"Unavailable – {field}")}
-    out["weekly"] = None
+    out["weekly"], out["beta_source"] = copper.lme_weekly()
+    print(f"Copper beta history: {out['beta_source']}")
+    if out["weekly"] is not None:
+        return out
+    out["beta_source"] = "COMEX copper futures (Yahoo HG=F) – LME copper unavailable this run"
     for attempt in range(RETRIES):
         try:
-            hist = yf.Ticker(copper.COPPER_TICKER).history(period=copper.HIST_PERIOD, interval="1d", auto_adjust=False)
+            hist = yf.Ticker(copper.COMEX_TICKER).history(period=copper.HIST_PERIOD, interval="1d", auto_adjust=False)
             out["weekly"] = copper.weekly_closes(hist)
             break
         except Exception as e:
@@ -730,7 +735,8 @@ def update_model_layout(wb):
                      "consensus EPS (mean of analysts' forecasts, which Yahoo licenses from third-party estimate providers), "
                      "latest financial statements (EBITDA, debt, cash, minorities, shares) and FX rates.")
         cv["B38"], cv["C38"] = "Copper", ("Price: Google Finance, COMEX copper (HGW00), previous settlement. Beta history: "
-                                         "3 years of weekly closes, COMEX copper futures (Yahoo HG=F).")
+                                         "3 years of weekly closes, LME copper (Bloomberg LMCADY export in the repo, "
+                                         "extended with Westmetall LME cash settlement for later weeks).")
         cv["C48"] = ("Copper Sensitivity sheet: type a copper price; share move = beta × copper % change. EPS, EBITDA, debt "
                      "and FX are the latest figures (refreshed daily from financial statements and Yahoo Finance); only the "
                      "copper price changes in the scenario – a market-price sensitivity, not an earnings forecast.")
@@ -834,7 +840,8 @@ def main():
     prices = copper.price_table(cu_weekly, stock_weekly, list(rows), dt.datetime.now(dt.timezone.utc))
     rets = copper.returns_table(prices)
     betas = {tk: copper.beta_stats(rets[tk], rets[copper.COPPER_TICKER]) for tk in rows}
-    copper.write_sheets(wb, prices, cu_close, cu["label"], stamp, cu["day"], "Copper price: " + cu["note"] + ".")
+    copper.write_sheets(wb, prices, cu_close, cu["label"], stamp, cu["day"], "Copper price: " + cu["note"] + ".",
+                        cu.get("beta_source"))
     copper.update_beta_sheet(wb, len(rets))
     copper.init_scenario(wb, cu_close)
     update_model_layout(wb)
@@ -886,6 +893,7 @@ def main():
              if x.get("next_earnings_date") and str(x["next_earnings_date"]) <= horizon),
             key=lambda r: r["date"])
         summary.update(copper.etf_summary(items, cu_close, cu["note"], prices))
+        summary["copper_beta_source"] = cu.get("beta_source")
         summary.update(copper_price_date=cu["day"], copper_price_field=cu["field"], copper_price_stale=cu["stale"])
         # single-price what-if box only when the WHATIF_COPPER_PRICE setting is used
         summary["copper_whatif"] = (copper.whatif_summary(items, summary["copper_beta_weighted"], cu_close, whatif_price)

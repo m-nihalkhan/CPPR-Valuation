@@ -4,7 +4,9 @@ Copper price sensitivity (copper beta) for the ETF valuation model.
 Method (also documented on the Copper Beta sheet and in README):
   * Weekly closes (Friday) over the last 3 years: 157 prices -> 156 weekly returns.
   * Stock returns are in each stock's own trading currency (dividend-adjusted closes);
-    copper is COMEX copper futures (Yahoo: HG=F) in US$/lb. Using local-currency returns
+    copper is LME copper (US$/t): Bloomberg LMCADY weekly closes from the Weekly_Copper_prices.xlsx file in the
+    repo, extended with LME cash-settlement prices from Westmetall for any weeks after the file ends.
+    (Fallback if neither is available: COMEX copper futures, Yahoo HG=F.) Using local-currency returns
     keeps exchange-rate moves out of the copper beta.
   * Copper beta = OLS slope of stock returns on copper returns (= Excel SLOPE), using only
     weeks where both returns exist. R², correlation, observations, standard error and a
@@ -22,7 +24,10 @@ import math
 import pandas as pd
 from openpyxl.styles import Alignment, Font, PatternFill
 
-COPPER_TICKER = "HG=F"       # Yahoo: used only for the 3-year weekly history behind the betas
+COPPER_TICKER = "LME"        # column key for the copper series behind the betas (LME copper, US$/t)
+COMEX_TICKER = "HG=F"        # Yahoo COMEX copper futures: fallback beta history only
+LME_FILES = ("Weekly_Copper_prices.xlsx", "data/Weekly_Copper_prices.xlsx")   # Bloomberg LMCADY export
+WESTMETALL_URL = "https://www.westmetall.com/en/markdaten.php?action=table&field=LME_Cu_cash"
 GOOGLE_URL = "https://www.google.com/finance/quote/HGW00:COMEX"   # current copper price (previous close)
 WEEKS = 156                  # weekly returns used (3 years)
 HIST_PERIOD = "5y"           # Yahoo history requested (yfinance has no "3y"; the grid keeps the last 3 years)
@@ -183,6 +188,73 @@ def weekly_closes(hist):
     return s.resample("W-FRI").last().dropna()
 
 
+def read_lme_file(paths=LME_FILES):
+    """Bloomberg LMCADY weekly closes from the uploaded Excel export (column A dates, column B prices).
+    Returns (Series indexed by Friday, path) or (None, None)."""
+    import os
+    from openpyxl import load_workbook
+    for path in paths:
+        if not os.path.exists(path):
+            continue
+        try:
+            ws = load_workbook(path, data_only=True, read_only=True).worksheets[0]
+            pts = {}
+            for row in ws.iter_rows(min_row=1, values_only=True):
+                d, v = (row + (None, None))[:2]
+                if isinstance(d, dt.datetime) and isinstance(v, (int, float)) and v > 0:
+                    d = pd.Timestamp(d).normalize()
+                    if d.weekday() == 4:                 # Friday closes only (Bloomberg fills holidays with the prior close)
+                        pts[d] = float(v)
+            if len(pts) >= 52:
+                return pd.Series(pts).sort_index(), path
+            print(f"LME file {path}: only {len(pts)} Friday prices found – ignored")
+        except Exception as e:
+            print(f"LME file {path} unreadable ({e})")
+    return None, None
+
+
+def westmetall_lme_daily(timeout=20):
+    """Daily LME copper cash-settlement prices (US$/t) for the current year from westmetall.com (free)."""
+    import re
+    import requests
+    months = {m: i for i, m in enumerate(["January", "February", "March", "April", "May", "June", "July", "August",
+                                          "September", "October", "November", "December"], 1)}
+    try:
+        html = requests.get(WESTMETALL_URL, timeout=timeout, headers={"User-Agent": "Mozilla/5.0"}).text
+    except Exception as e:
+        print(f"Westmetall LME fetch failed ({e})")
+        return None
+    text = re.sub(r"<[^>]+>", " ", html)
+    pts = {}
+    for d, m, y, v in re.findall(r"(\d{1,2})\.\s+([A-Z][a-z]+)\s+(\d{4})\s+([\d,]+\.\d+)", text):
+        if m in months:
+            pts[pd.Timestamp(int(y), months[m], int(d))] = float(v.replace(",", ""))
+    if not pts:
+        print("Westmetall LME page: no prices found")
+        return None
+    return pd.Series(pts).sort_index()
+
+
+def lme_weekly():
+    """LME copper weekly (Friday) closes for the betas: Bloomberg file first, Westmetall for later weeks.
+    Returns (Series or None, description)."""
+    bb, path = read_lme_file(LME_FILES)
+    wm = westmetall_lme_daily()
+    wm_w = wm.resample("W-FRI").last().dropna() if wm is not None else None
+    if bb is None and wm_w is None:
+        return None, "LME copper unavailable"
+    if bb is None:
+        return wm_w, "LME cash settlement (Westmetall) – Bloomberg file not found, so only this year's weeks are available"
+    desc = f"Bloomberg LMCADY weekly closes ({path}) to {bb.index[-1]:%d %b %Y}"
+    if wm_w is not None:
+        extra = wm_w[wm_w.index > bb.index[-1]]
+        if not extra.empty:
+            bb = pd.concat([bb, extra])
+            desc += (f", then LME cash settlement from Westmetall to {extra.index[-1]:%d %b %Y} "
+                     f"({len(extra)} week{'s' if len(extra) > 1 else ''} – upload a fresh Bloomberg export to replace)")
+    return bb, desc
+
+
 def last_complete_friday(now_utc):
     """Most recent Friday whose trading week has fully closed (US close ≈ 21:00 UTC)."""
     d = now_utc.date()
@@ -272,7 +344,8 @@ def read_previous_weekly(wb):
         vals = {d: ws.cell(r, c).value for r, d in dates if d is not None}
         s = pd.Series({d: v for d, v in vals.items() if isinstance(v, (int, float))}, dtype=float)
         if not s.empty:
-            key = COPPER_TICKER if str(name).startswith("Copper") else str(name)
+            nm = str(name)
+            key = (COPPER_TICKER if nm == f"Copper ({COPPER_TICKER})" else COMEX_TICKER) if nm.startswith("Copper") else nm
             out[key] = s.sort_index()
     return out
 
@@ -297,7 +370,7 @@ def _header(ws, row, values):
         cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
 
 
-def write_sheets(wb, prices, copper_close, copper_date, stamp, copper_iso=None, note=None):
+def write_sheets(wb, prices, copper_close, copper_date, stamp, copper_iso=None, note=None, beta_source=None):
     """Rewrite the Copper History (values) and Copper Returns (formulas) sheets."""
     anchor = "Copper Beta" if "Copper Beta" in wb.sheetnames else "Valuation"
     hs = _sheet(wb, HIST_SHEET, anchor)
@@ -311,15 +384,15 @@ def write_sheets(wb, prices, copper_close, copper_date, stamp, copper_iso=None, 
     hs["D2"] = "Close of:"
     hs["E2"] = copper_date
     hs["F2"] = copper_iso
-    hs["G2"] = (f"Current price: Google Finance (COMEX: HGW00). Weekly history below: Friday closes, last {WEEKS + 1} weeks (3 years), "
-                f"Yahoo HG=F (same COMEX contract, US$/lb); "
+    hs["G2"] = (f"Current price: Google Finance (COMEX: HGW00). Weekly history below (used for the betas): Friday closes, "
+                f"last {WEEKS + 1} weeks (3 years); copper = LME copper, US$/t ({beta_source or 'see README'}); "
                 f"stocks in their own trading currency, dividend-adjusted. Refreshed {stamp}." + (f" {note}" if note else ""))
     for ref in ("A2", "D2"):
         hs[ref].font = Font(name="Arial", size=10, bold=True)
     hs["C2"].number_format = '"US$"0.0000'
     hs["G2"].font = Font(name="Arial", size=9, italic=True, color="595959")
     hs["F2"].font = Font(name="Arial", size=9, color="FFFFFF")      # machine-readable date (kept out of sight)
-    _header(hs, FIRST_ROW - 1, ["Week ending", "Copper (HG=F)"] + names[1:])
+    _header(hs, FIRST_ROW - 1, ["Week ending", f"Copper ({COPPER_TICKER})"] + names[1:])
     for i, (d, row) in enumerate(prices.iterrows()):
         r = FIRST_ROW + i
         hs.cell(r, 1, d.date()).number_format = "dd-mmm-yy"
@@ -337,7 +410,7 @@ def write_sheets(wb, prices, copper_close, copper_date, stamp, copper_iso=None, 
     rs["A1"].font = Font(name="Arial", size=16, bold=True, color=NAVY)
     rs["A2"] = "Blank where either week's price is missing. Column B is copper; the Copper Beta sheet regresses each stock column on it."
     rs["A2"].font = Font(name="Arial", size=9, italic=True, color="595959")
-    _header(rs, FIRST_ROW - 1, ["Week ending", "Copper (HG=F)"] + names[1:])
+    _header(rs, FIRST_ROW - 1, ["Week ending", f"Copper ({COPPER_TICKER})"] + names[1:])
     q = "'" + HIST_SHEET + "'!"
     for i in range(len(prices) - 1):
         r, src, prv = FIRST_ROW + i, FIRST_ROW + i + 1, FIRST_ROW + i
@@ -371,12 +444,12 @@ def update_beta_sheet(wb, n_returns):
                 if isinstance(v, str) and v.startswith("=") and "Copper Returns" in v:
                     c.value = rng.sub(lambda m: m.group(1) + (str(last) if int(m.group(2)) > FIRST_ROW else m.group(2)), v)
         ws["A2"] = ("OLS regression of each stock's weekly return (own currency, dividend-adjusted) on the weekly return of "
-                    f"COMEX copper futures (HG=F), last 3 years ({n_returns} weeks, Friday to Friday). Beta 1.5 = the share has "
+                    f"LME copper (Bloomberg LMCADY), last 3 years ({n_returns} weeks, Friday to Friday). Beta 1.5 = the share has "
                     "historically moved ~1.5% in the same week for each 1% copper move. Needs ≥52 paired weeks; "
                     "R² < 0.10 = weak relationship. All formulas – trace them back to Copper Returns.")
     if "Cover" in wb.sheetnames:
-        wb["Cover"]["C45"] = ("Slope of a regression of each stock's weekly return (own currency, dividend-adjusted) on COMEX "
-                              f"copper futures (HG=F) returns over the last 3 years ({n_returns} weeks). Needs ≥52 paired weeks. "
+        wb["Cover"]["C45"] = ("Slope of a regression of each stock's weekly return (own currency, dividend-adjusted) on LME "
+                              f"copper (Bloomberg LMCADY) returns over the last 3 years ({n_returns} weeks). Needs ≥52 paired weeks. "
                               "Horizon: the estimated share-price move in the same week as the copper move.")
     if "Dashboard" in wb.sheetnames:
         wb["Dashboard"]["B29"] = "Copper beta (3y weekly)"
@@ -582,11 +655,11 @@ def write_charts(wb, prices):
         return float(end / past - 1) if past else None
 
     spark = []
-    table = [("Copper (HG=F)", COPPER_TICKER, None, None)] + [(nm, t, w, r) for r, _, nm, t, w in hold]
+    table = [(f"Copper ({COPPER_TICKER})", COPPER_TICKER, None, None)] + [(nm, t, w, r) for r, _, nm, t, w in hold]
     for i, (nm, t, w, hr) in enumerate(table):
         r = TABLE_ROW + 1 + i
         ws.cell(r, 1, nm)
-        ws.cell(r, 2, "HG=F" if t == COPPER_TICKER else t)
+        ws.cell(r, 2, "LMCADY" if t == COPPER_TICKER else t)
         if w is not None:
             ws.cell(r, 3, w).number_format = "0.00%"
             ws.cell(r, 4, f"='Copper Beta'!G{hr}").number_format = '0.00;[Red]-0.00;0.00'

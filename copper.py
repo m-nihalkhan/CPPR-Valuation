@@ -26,7 +26,8 @@ from openpyxl.styles import Alignment, Font, PatternFill
 
 COPPER_TICKER = "LME"        # column key for the copper series behind the betas (LME copper, US$/t)
 COMEX_TICKER = "HG=F"        # Yahoo COMEX copper futures: fallback beta history only
-LME_FILES = ("Weekly_Copper_prices.xlsx", "data/Weekly_Copper_prices.xlsx")   # Bloomberg LMCADY export
+LME_FILES = None   # Bloomberg LMCADY export: any .xlsx in the repo root or data/ whose name contains "copper" and "price"
+                   # (e.g. "Weekly Copper prices.xlsx" or "Weekly_Copper_prices.xlsx"); the newest one is used
 WESTMETALL_URL = "https://www.westmetall.com/en/markdaten.php?action=table&field=LME_Cu_cash"
 GOOGLE_URL = "https://www.google.com/finance/quote/HGW00:COMEX"   # current copper price (previous close)
 WEEKS = 156                  # weekly returns used (3 years)
@@ -191,8 +192,13 @@ def weekly_closes(hist):
 def read_lme_file(paths=LME_FILES):
     """Bloomberg LMCADY weekly closes from the uploaded Excel export (column A dates, column B prices).
     Returns (Series indexed by Friday, path) or (None, None)."""
+    import glob
     import os
     from openpyxl import load_workbook
+    if paths is None:
+        found = [f for d in (".", "data") for f in glob.glob(os.path.join(d, "*.xlsx"))
+                 if "copper" in os.path.basename(f).lower() and "price" in os.path.basename(f).lower()]
+        paths = sorted(found, key=os.path.getmtime, reverse=True)
     for path in paths:
         if not os.path.exists(path):
             continue

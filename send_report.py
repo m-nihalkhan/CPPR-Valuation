@@ -201,12 +201,12 @@ def copper_section(s):
                f'copper move. Betas are estimated from <b>3 years of weekly returns</b> ({weeks} weeks'
                f'{", " + escape(window) if window else ""}). Valuations use this morning&rsquo;s earnings, debt and FX (refreshed every day from the latest financial statements, analyst forecasts and FX rates on Yahoo Finance); the scenario changes only the copper price.</td></tr></table></td></tr>')
     cu, wk = s.get("copper_price"), s.get("copper_week_change")
-    cu_txt = f"US${cu:,.2f}" if isinstance(cu, (int, float)) else "n/a"
+    cu_txt = f"US${cu:,.0f}" if isinstance(cu, (int, float)) else "n/a"
     cov = s.get("copper_beta_coverage")
     sc = s.get("copper_scenarios") or {}
     out.append(f'<tr><td style="padding:0 {GUT}px"><table width="100%" cellpadding="0" cellspacing="0"><tr>'
                + tile_cells([
-                   tile("Copper (US$/lb)", cu_txt, copper_note(s, wk)),
+                   tile("LME copper (US$/t)", cu_txt, copper_note(s, wk)),
                    tile("ETF copper beta", beta_txt(s.get("copper_beta_weighted")),
                         f'{cov * 100:.0f}% of fund covered' if isinstance(cov, (int, float)) else ""),
                    tile("If copper moves &plusmn;10% in a week", pct(sc.get("+10%"), 1, False),
@@ -217,7 +217,7 @@ def copper_section(s):
     tdl = f'style="padding:8px 10px;{FONT};font-size:12px;color:{INK};border-bottom:1px solid {LINE};text-align:left;white-space:nowrap"'
     heads = ["", "Bear<br>&minus;20%", "&minus;10%", "+10%", "Bull<br>+20%"]
     keys, shocks = ["-20%", "-10%", "+10%", "+20%"], [-0.2, -0.1, 0.1, 0.2]
-    price_row = [f"US${cu * (1 + k):,.2f}" if isinstance(cu, (int, float)) else "n/a" for k in shocks]
+    price_row = [f"US${cu * (1 + k):,.0f}" if isinstance(cu, (int, float)) else "n/a" for k in shocks]
     move_row = [f"<b>{pct(sc.get(k))}</b>" for k in keys]
     table = (f'<table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;border:1px solid {LINE}">'
              + "<tr>" + "".join(f"<th {th}>{h}</th>" for h in heads) + "</tr>"
@@ -286,9 +286,9 @@ def sources_block(data, s, hs):
     ]
     if s.get("copper_price") is not None:
         items.append(
-            f'<b>Copper price:</b> COMEX copper futures (continuous front-month, US$/lb) from '
-            f'<a href="https://www.google.com/finance/quote/HGW00:COMEX" {a}>Google Finance (COMEX: HGW00)</a>'
-            f' &mdash; {escape(str(s.get("copper_price_source") or ""))}.')
+            f'<b>Copper price:</b> LME copper official cash settlement (US$ per tonne) from '
+            f'<a href="https://www.westmetall.com/en/markdaten.php?action=table&amp;field=LME_Cu_cash" {a}>Westmetall</a>'
+            f' &mdash; {escape(str(s.get("copper_price_source") or ""))}. The betas use the same LME copper price.')
         items.append('<b>Copper beta:</b> ordinary least squares regression of each holding&rsquo;s weekly return '
                      '(own currency, dividend-adjusted) on the weekly return of LME copper over the last '
                      f'3 years (156 weeks, Friday to Friday; {escape(str(s.get("copper_beta_source") or "Bloomberg LMCADY"))}). Horizon: the estimated share-price move in the same week as the '

@@ -376,22 +376,27 @@ def fetch(ticker):
 
 
 def fetch_copper(prev):
-    """Copper price from Google Finance (COMEX: HGW00): the settlement / previous-close figure for the
-    same trading day as the stock closes (the latest settled day), with that date. The 3-year weekly history for the betas is LME copper
+    """Copper price: the latest LME official cash settlement (US$/t) from Westmetall, with its date. The 3-year weekly history for the betas is LME copper
     (Bloomberg LMCADY file in the repo, extended with Westmetall LME cash settlement); Yahoo HG=F (COMEX) only if LME is unavailable.
-    If Google fails, the last good Google price (and its date) is reused and flagged as stale.
+    If Westmetall fails, the last good price (and its date) is reused and flagged as stale.
     Returns dict: price, day (ISO), label (for Excel), field, note (for email), weekly."""
-    fields, reason = copper.google_copper_fields()
-    price, day, field = copper.pick_copper_close(fields) if fields else (None, None, reason)
+    # Current copper price = latest LME official cash settlement (US$/t) from Westmetall – the same LME price the
+    # betas are measured against. (COMEX / Google Finance is no longer used.)
+    daily = copper.westmetall_lme_daily()
+    price = day = None
+    field = "Westmetall LME price unavailable"
+    if daily is not None and len(daily):
+        day, price = daily.index[-1].date(), float(daily.iloc[-1])
     stamp = dt.datetime.now(ZoneInfo("Australia/Sydney")).strftime("%d %b %Y %H:%M")
     if price is not None:
-        kind = "settlement" if field.startswith("settlement") else "previous close"
-        out = {"price": price, "day": day.isoformat(), "field": kind, "stale": False,
-               "label": f"{day:%a %d %b %Y} ({kind}, Google Finance)",
-               "note": f"{kind} for {day:%a %d %b %Y}, retrieved {stamp} Sydney"}
+        kind = "LME cash settlement"
+        old = (dt.date.today() - day).days > 5
+        out = {"price": price, "day": day.isoformat(), "field": kind, "stale": old,
+               "label": f"{day:%a %d %b %Y} ({kind}, Westmetall)" + (" – STALE" if old else ""),
+               "note": f"{kind} for {day:%a %d %b %Y}, retrieved {stamp} Sydney" + (" (STALE: no newer LME price)" if old else "")}
     else:
         print(f"Copper: {field}")
-        ok = isinstance(prev.get("price"), (int, float))
+        ok = isinstance(prev.get("price"), (int, float)) and prev.get("price") > 100   # ignore old US$/lb (COMEX) values
         out = {"price": prev.get("price") if ok else None, "day": prev.get("day") if ok else None,
                "field": "previous close", "stale": True,
                "label": (str(prev.get("label") or "").replace(" – STALE", "") + " – STALE") if ok else "unavailable",
@@ -593,6 +598,17 @@ def validate(rec, now):
 NEG_MULT = '0.00"x";[Red]"–";"-"'      # negative multiple shown as a red dash (value kept in the cell)
 
 
+def lme_units(wb):
+    """Copper is now LME (US$/t): relabel US$/lb cells and use whole-dollar formats for copper prices."""
+    for ws in wb.worksheets:
+        for row in ws.iter_rows():
+            for c in row:
+                if isinstance(c.value, str) and "US$/lb" in c.value and not c.value.startswith("="):
+                    c.value = c.value.replace("US$/lb", "US$/t")
+                if c.number_format in ('"US$"0.00', '"US$"0.0000'):
+                    c.number_format = '"US$"#,##0'
+
+
 def update_model_layout(wb):
     """Keep the workbook in line with the current design. Safe to run every day:
     NAV removed, negative multiples shown as red dashes, analyst counts and data checks on the
@@ -722,7 +738,7 @@ def update_model_layout(wb):
             "old removes that holding's multiples (n/a) until a fresh one arrives; Yahoo Statistics-page figures are used only "
             "if their market cap matches today's price x shares (and they are dated within a month), otherwise the live quote "
             "fields are used and the reason recorded; financial statements more than 9 months old are flagged; the copper "
-            "price is flagged STALE if Google Finance fails.")
+            "price is flagged STALE if the LME price from Westmetall is unavailable or more than 5 days old.")
         cv["C24"].alignment = Alignment(wrap_text=True, vertical="top")
         cv["C14"] = ("Yahoo Finance's published trailing P/E (Statistics page). If Yahoo has none: price ÷ EPS over the "
                      "last 12 months from the company's reported results.")
@@ -743,7 +759,7 @@ def update_model_layout(wb):
         cv["C37"] = ("Yahoo Finance via the yfinance Python library: closing prices on each stock's home exchange, trailing EPS, "
                      "consensus EPS (mean of analysts' forecasts, which Yahoo licenses from third-party estimate providers), "
                      "latest financial statements (EBITDA, debt, cash, minorities, shares) and FX rates.")
-        cv["B38"], cv["C38"] = "Copper", ("Price: Google Finance, COMEX copper (HGW00), previous settlement. Beta history: "
+        cv["B38"], cv["C38"] = "Copper", ("Price: LME copper official cash settlement (US$/t), Westmetall. Beta history: "
                                          "3 years of weekly closes, LME copper (Bloomberg LMCADY export in the repo, "
                                          "extended with Westmetall LME cash settlement for later weeks).")
         cv["C48"] = ("Copper Sensitivity sheet: type a copper price; share move = beta × copper % change. EPS, EBITDA, debt "
@@ -854,10 +870,11 @@ def main():
     copper.update_beta_sheet(wb, len(rets))
     copper.init_scenario(wb, cu_close)
     update_model_layout(wb)
+    lme_units(wb)
     whatif_price = copper.set_whatif(wb, os.environ.get("WHATIF_COPPER_PRICE"))
     copper.write_charts(wb, prices)
     copper.fill_beta_chart(wb, {h["ticker"]: {"company": h["company"], **betas.get(h["ticker"], {})} for h in holdings})
-    print(f"Copper: {cu_close} US$/lb – {cu['note']}; betas for "
+    print(f"Copper: {cu_close} US$/t – {cu['note']}; betas for "
           f"{sum(1 for b in betas.values() if b['copper_beta'] is not None)}/{len(betas)} tickers")
 
     wb.calculation.fullCalcOnLoad = True   # Excel recalculates everything on open

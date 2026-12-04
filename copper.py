@@ -29,7 +29,8 @@ COMEX_TICKER = "HG=F"        # Yahoo COMEX copper futures: fallback beta history
 LME_FILES = None   # Bloomberg LMCADY export: any .xlsx in the repo root or data/ whose name contains "copper" and "price"
                    # (e.g. "Weekly Copper prices.xlsx" or "Weekly_Copper_prices.xlsx"); the newest one is used
 WESTMETALL_URL = "https://www.westmetall.com/en/markdaten.php?action=table&field=LME_Cu_cash"
-GOOGLE_URL = "https://www.google.com/finance/quote/HGW00:COMEX"   # current copper price (previous close)
+GOOGLE_URL = "https://www.google.com/finance/quote/HGW00:COMEX"   # no longer used (copper price is LME, from Westmetall)
+LB_PER_T = 2204.62
 WEEKS = 156                  # weekly returns used (3 years)
 HIST_PERIOD = "5y"           # Yahoo history requested (yfinance has no "3y"; the grid keeps the last 3 years)
 HORIZON = "3-year weekly"    # how the horizon is described in the email and model
@@ -385,12 +386,12 @@ def write_sheets(wb, prices, copper_close, copper_date, stamp, copper_iso=None, 
 
     hs["A1"] = "Copper History – weekly closes (written by refresh.py – do not edit)"
     hs["A1"].font = Font(name="Arial", size=16, bold=True, color=NAVY)
-    hs["A2"] = "Copper previous close (US$/lb):"
+    hs["A2"] = "LME copper, latest cash settlement (US$/t):"
     hs["C2"] = copper_close
     hs["D2"] = "Close of:"
     hs["E2"] = copper_date
     hs["F2"] = copper_iso
-    hs["G2"] = (f"Current price: Google Finance (COMEX: HGW00). Weekly history below (used for the betas): Friday closes, "
+    hs["G2"] = (f"Current price: LME official cash settlement (Westmetall). Weekly history below (used for the betas): Friday closes, "
                 f"last {WEEKS + 1} weeks (3 years); copper = LME copper, US$/t ({beta_source or 'see README'}); "
                 f"stocks in their own trading currency, dividend-adjusted. Refreshed {stamp}." + (f" {note}" if note else ""))
     for ref in ("A2", "D2"):
@@ -465,8 +466,9 @@ def init_scenario(wb, copper_close):
     """Give the what-if copper price a starting value once; never overwrite the user's input."""
     if SENS_SHEET in wb.sheetnames and copper_close:
         cell = wb[SENS_SHEET]["C7"]
-        if not isinstance(cell.value, (int, float)):
-            cell.value = round(copper_close * 1.10, 2)
+        # (re)start it at +10% if empty, or if it is still a US$/lb figure from before the switch to LME (US$/t)
+        if not isinstance(cell.value, (int, float)) or (copper_close > 1000 and cell.value < 100):
+            cell.value = round(copper_close * 1.10, -1)
 
 
 def set_whatif(wb, value):
@@ -481,7 +483,9 @@ def set_whatif(wb, value):
         print(f"WHATIF_COPPER_PRICE '{value}' is not a number – ignored")
         v = None
     if v is not None and v > 0:
-        cell.value = round(v, 4)
+        if v < 100:                      # given in US$/lb (old setting) – convert to US$/t
+            v *= LB_PER_T
+        cell.value = round(v, 0)
     return cell.value if isinstance(cell.value, (int, float)) else None
 
 
@@ -612,7 +616,7 @@ def write_charts(wb, prices):
 
     hs = wb[HIST_SHEET]
     # Chart 1: copper price
-    c1 = style(LineChart(), "Copper price (US$/lb, weekly)", "US$/lb")
+    c1 = style(LineChart(), "LME copper (US$/t, weekly)", "US$/t")
     c1.add_data(Reference(hs, min_col=2, min_row=FIRST_ROW - 1, max_row=last_row), titles_from_data=True)
     c1.set_categories(Reference(hs, min_col=1, min_row=FIRST_ROW, max_row=last_row))
     c1.legend = None
